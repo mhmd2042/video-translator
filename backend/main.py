@@ -125,6 +125,11 @@ LANGUAGES = {
 }
 
 
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
 @app.get("/", response_class=HTMLResponse)
 def root():
     return HTMLResponse(Path(__file__).parent.joinpath("dashboard.html").read_text(encoding="utf-8"))
