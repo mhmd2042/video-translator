@@ -3,7 +3,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
@@ -32,38 +32,10 @@ executor = ThreadPoolExecutor(max_workers=MAX_CONCURRENT)
 jobs: dict[str, Job] = {}
 jobs_lock = asyncio.Lock()
 
-connected: set[WebSocket] = set()
 
-
-# ---------------------------------------------------------------------------
-# WebSocket broadcast
-# ---------------------------------------------------------------------------
-
-async def broadcast(job: Job):
-    if not connected:
-        return
-    data = job.to_dict()
-    dead = []
-    for ws in connected:
-        try:
-            await ws.send_json({"type": "job_update", "job": data})
-        except Exception:
-            dead.append(ws)
-    for ws in dead:
-        connected.discard(ws)
-
-
-def notify_sync(job: Job):
-    """Called from worker threads -> schedules broadcast on the event loop."""
-    try:
-        loop = asyncio.get_event_loop()
-        if loop.is_running():
-            asyncio.run_coroutine_threadsafe(broadcast(job), loop)
-        else:
-            loop.run_until_complete(broadcast(job))
-    except RuntimeError:
-        # no event loop in this thread: fire and forget
-        asyncio.run(broadcast(job))
+def _noop(_job: Job):
+    """Progress is read via polling on /jobs; no push channel needed."""
+    pass
 
 
 # ---------------------------------------------------------------------------
@@ -188,7 +160,7 @@ async def upload(request: Request):
             jobs[job_id] = job
 
         # start processing in the parallel executor
-        executor.submit(process_job, job, notify_sync)
+        executor.submit(process_job, job, _noop)
         created.append(job.to_dict())
 
     return {"jobs": created}
@@ -327,26 +299,6 @@ async def translate_batch(request: Request):
         return JSONResponse(status_code=500, content={"error": str(e)})
 
     return {"translations": results}
-
-
-@app.websocket("/ws")
-async def ws_endpoint(ws: WebSocket):
-    await ws.accept()
-    connected.add(ws)
-    try:
-        # send current state snapshot on connect
-        async with jobs_lock:
-            snapshot = [j.to_dict() for j in jobs.values()]
-        await ws.send_json({"type": "snapshot", "jobs": snapshot})
-        while True:
-            msg = await ws.receive_text()
-            # keep-alive: ignore ping messages
-            if msg == "ping":
-                await ws.send_text("pong")
-    except WebSocketDisconnect:
-        pass
-    finally:
-        connected.discard(ws)
 
 
 if __name__ == "__main__":

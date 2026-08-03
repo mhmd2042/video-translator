@@ -5,7 +5,6 @@ import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../models/video_job.dart';
 
@@ -34,11 +33,9 @@ class ApiService {
     await prefs.setString(_storageKey, url);
   }
 
-  WebSocketChannel? _channel;
+  Timer? _pollTimer;
   final _listeners = <void Function(List<VideoJob>)>[];
-
-  String get wsUrl =>
-      '${baseUrl.replaceFirst('http://', 'ws://').replaceFirst('https://', 'wss://')}/ws';
+  static const _pollInterval = Duration(seconds: 2);
 
   Future<Map<String, String>> fetchLanguages() async {
     final res = await http.get(Uri.parse('$baseUrl/languages'));
@@ -158,37 +155,31 @@ class ApiService {
     if (res.statusCode != 200) throw Exception('Delete failed');
   }
 
-  /// Connects to the WebSocket for live progress updates.
+  /// Starts polling the server for live job updates.
   void connect({required void Function(List<VideoJob>) onUpdate}) {
     _listeners.add(onUpdate);
-    if (_channel != null) return;
+    if (_pollTimer != null) return;
 
-    _channel = WebSocketChannel.connect(Uri.parse(wsUrl));
-    _channel!.stream.listen(
-      (data) {
-        final msg = jsonDecode(data as String) as Map<String, dynamic>;
-        if (msg['type'] == 'snapshot') {
-          final jobs = (msg['jobs'] as List)
-              .map((j) => VideoJob.fromJson(j as Map<String, dynamic>))
-              .toList();
-          for (final l in _listeners) {
-            l(jobs);
-          }
-        } else if (msg['type'] == 'job_update') {
-          final job = VideoJob.fromJson(msg['job'] as Map<String, dynamic>);
-          for (final l in _listeners) {
-            l([job]);
-          }
+    _poll();
+    _pollTimer = Timer.periodic(_pollInterval, (_) => _poll());
+  }
+
+  Future<void> _poll() async {
+    try {
+      final jobs = await fetchJobs();
+      if (!_listeners.isEmpty) {
+        for (final l in _listeners) {
+          l(jobs);
         }
-      },
-      onDone: () => _channel = null,
-      onError: (_) => _channel = null,
-    );
+      }
+    } catch (_) {
+      // server unreachable: keep polling, next tick may succeed
+    }
   }
 
   void disconnect() {
     _listeners.clear();
-    _channel?.sink.close();
-    _channel = null;
+    _pollTimer?.cancel();
+    _pollTimer = null;
   }
 }
