@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from faster_whisper import WhisperModel
+
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("pipeline")
@@ -65,7 +65,9 @@ _model: dict = {}
 _model_lock = threading.Lock()
 
 
-def get_model(quality: str = "fast") -> WhisperModel:
+def get_model(quality: str = "fast") -> "WhisperModel":
+    from faster_whisper import WhisperModel
+
     model_name = QUALITY_MODEL.get(quality, QUALITY_MODEL["fast"])
     with _model_lock:
         if model_name not in _model:
