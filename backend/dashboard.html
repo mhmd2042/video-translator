@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>مترجم الفيديو — الخادم</title>
+<style>
+  :root {
+    --bg: #0f1220;
+    --card: #171a2e;
+    --card2: #1e2240;
+    --border: #2a2f52;
+    --text: #e8eaf6;
+    --muted: #9aa0c3;
+    --accent: #6c8cff;
+    --green: #35d07f;
+    --yellow: #f5b84b;
+    --red: #ff6b6b;
+    --blue: #6c8cff;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: "Segoe UI", Tahoma, "Noto Naskh Arabic", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+  }
+  .topbar {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 18px 28px;
+    background: linear-gradient(120deg, #141833, #1a1f3d);
+    border-bottom: 1px solid var(--border);
+    position: sticky; top: 0; z-index: 10;
+  }
+  .logo { display: flex; align-items: center; gap: 12px; }
+  .logo-icon {
+    width: 42px; height: 42px; border-radius: 12px;
+    background: linear-gradient(135deg, var(--accent), #9b6cff);
+    display: grid; place-items: center; font-size: 20px; color: white;
+  }
+  .logo h1 { font-size: 20px; font-weight: 700; }
+  .logo span { font-size: 12px; color: var(--muted); }
+  .status-pill {
+    display: flex; align-items: center; gap: 8px;
+    background: rgba(53, 208, 127, .12);
+    border: 1px solid rgba(53, 208, 127, .35);
+    color: var(--green);
+    padding: 7px 16px; border-radius: 999px; font-size: 13px; font-weight: 600;
+  }
+  .status-pill .dot {
+    width: 9px; height: 9px; border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 10px var(--green);
+    animation: pulse 1.6s infinite;
+  }
+  .status-pill.offline { color: var(--red); border-color: rgba(255,107,107,.35); background: rgba(255,107,107,.1); }
+  .status-pill.offline .dot { background: var(--red); box-shadow: 0 0 10px var(--red); }
+  @keyframes pulse { 50% { opacity: .4; } }
+
+  .stats {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+    gap: 16px; padding: 24px 28px 0;
+  }
+  .stat {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 16px; padding: 18px 20px;
+    display: flex; flex-direction: column; gap: 6px;
+    transition: transform .15s ease;
+  }
+  .stat:hover { transform: translateY(-2px); }
+  .stat .num { font-size: 30px; font-weight: 800; }
+  .stat .lbl { font-size: 13px; color: var(--muted); }
+  .stat.c-green .num { color: var(--green); }
+  .stat.c-yellow .num { color: var(--yellow); }
+  .stat.c-blue .num { color: var(--blue); }
+  .stat.c-red .num { color: var(--red); }
+
+  .section { padding: 24px 28px; }
+  .section-head {
+    display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px;
+  }
+  .section-head h2 { font-size: 16px; font-weight: 700; }
+  .btn {
+    background: var(--card2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 10px;
+    padding: 8px 16px; font-size: 13px; cursor: pointer; font-family: inherit;
+    transition: background .15s;
+  }
+  .btn:hover { background: #252a4d; }
+  .btn.danger { color: var(--red); border-color: rgba(255,107,107,.4); }
+  .btn.danger:hover { background: rgba(255,107,107,.1); }
+
+  .jobs {
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .job {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 16px; padding: 18px 20px;
+    display: flex; align-items: center; gap: 16px;
+  }
+  .job .thumb {
+    width: 86px; height: 52px; border-radius: 10px; flex-shrink: 0;
+    background: linear-gradient(135deg, #232750, #1a1e3a);
+    display: grid; place-items: center; font-size: 20px;
+    border: 1px solid var(--border); overflow: hidden;
+  }
+  .job .thumb img { width: 100%; height: 100%; object-fit: cover; }
+  .job .info { flex: 1; min-width: 0; }
+  .job .name {
+    font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden;
+    text-overflow: ellipsis; direction: ltr; text-align: right;
+  }
+  .job .meta { font-size: 12px; color: var(--muted); margin-top: 4px; display: flex; gap: 12px; flex-wrap: wrap; }
+  .job .stage { font-size: 13px; color: var(--accent); margin-top: 6px; }
+  .bar { height: 5px; background: #232750; border-radius: 99px; margin-top: 8px; overflow: hidden; }
+  .bar > div { height: 100%; border-radius: 99px; background: var(--accent); transition: width .4s; }
+  .badge {
+    font-size: 11px; font-weight: 700; padding: 5px 12px; border-radius: 999px;
+    flex-shrink: 0;
+  }
+  .b-processing { background: rgba(108,140,255,.15); color: var(--blue); }
+  .b-queued { background: rgba(245,184,75,.15); color: var(--yellow); }
+  .b-done { background: rgba(53,208,127,.15); color: var(--green); }
+  .b-failed, .b-error { background: rgba(255,107,107,.15); color: var(--red); }
+  .b-canceled { background: rgba(154,160,195,.15); color: var(--muted); }
+  .job-actions { display: flex; gap: 8px; flex-shrink: 0; }
+  .job-actions a, .job-actions button {
+    font-size: 12px; padding: 7px 12px; border-radius: 9px; text-decoration: none;
+    border: 1px solid var(--border); background: var(--card2); color: var(--text);
+    cursor: pointer; font-family: inherit; transition: background .15s;
+  }
+  .job-actions a:hover, .job-actions button:hover { background: #252a4d; }
+  .job-actions .play { color: var(--green); border-color: rgba(53,208,127,.4); }
+  .job-actions .x { color: var(--red); border-color: rgba(255,107,107,.4); }
+
+  .empty {
+    text-align: center; padding: 60px 20px; color: var(--muted); font-size: 14px;
+    background: var(--card); border: 1px dashed var(--border); border-radius: 16px;
+  }
+  .empty .big { font-size: 42px; margin-bottom: 10px; }
+  .toast {
+    position: fixed; bottom: 24px; right: 24px;
+    background: var(--card2); border: 1px solid var(--border);
+    padding: 12px 20px; border-radius: 12px; font-size: 13px;
+    opacity: 0; transform: translateY(10px); transition: all .25s; z-index: 100;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <div class="logo">
+    <div class="logo-icon">🎬</div>
+    <div>
+      <h1>مترجم الفيديو</h1>
+      <span>خادم الترجمة والحرق — v1.0.0</span>
+    </div>
+  </div>
+  <div class="status-pill" id="statusPill">
+    <span class="dot"></span><span id="statusText">جارٍ الاتصال...</span>
+  </div>
+</div>
+
+<div class="stats">
+  <div class="stat c-blue"><span class="num" id="stTotal">0</span><span class="lbl">إجمالي الفيديوهات</span></div>
+  <div class="stat c-yellow"><span class="num" id="stActive">0</span><span class="lbl">قيد المعالجة</span></div>
+  <div class="stat c-green"><span class="num" id="stDone">0</span><span class="lbl">مكتملة</span></div>
+  <div class="stat c-red"><span class="num" id="stFailed">0</span><span class="lbl">فاشلة</span></div>
+</div>
+
+<div class="section">
+  <div class="section-head">
+    <h2>المهام</h2>
+    <div style="display:flex;gap:8px">
+      <button class="btn danger" onclick="clearJobs()">🗑 مسح الكل</button>
+    </div>
+  </div>
+  <div class="jobs" id="jobsList"></div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const STATUS = {
+  processing: ['قيد المعالجة', 'b-processing'],
+  queued: ['في الانتظار', 'b-queued'],
+  done: ['مكتمل', 'b-done'],
+  failed: ['فشل', 'b-failed'],
+  canceling: ['جارٍ الإيقاف', 'b-queued'],
+  canceled: ['ملغى', 'b-canceled'],
+};
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  return r.json();
+}
+
+function esc(s) { return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+function loadJobs() {
+  fetch('/jobs')
+    .then(r => r.json())
+    .then(jobs => {
+      document.getElementById('statusPill').className = 'status-pill';
+      document.getElementById('statusText').textContent = 'متصل بالخادم';
+      render(jobs);
+    })
+    .catch(() => {
+      document.getElementById('statusPill').className = 'status-pill offline';
+      document.getElementById('statusText').textContent = 'غير متصل';
+    });
+}
+
+function render(jobs) {
+  const total = jobs.length;
+  const active = jobs.filter(j => j.status === 'processing' || j.status === 'queued' || j.status === 'canceling').length;
+  const done = jobs.filter(j => j.status === 'done').length;
+  const failed = jobs.filter(j => j.status === 'failed').length;
+  document.getElementById('stTotal').textContent = total;
+  document.getElementById('stActive').textContent = active;
+  document.getElementById('stDone').textContent = done;
+  document.getElementById('stFailed').textContent = failed;
+
+  const list = document.getElementById('jobsList');
+  if (!jobs.length) {
+    list.innerHTML = '<div class="empty"><div class="big">📭</div>لا توجد مهام حالياً — أرسل فيديو من التطبيق وستظهر هنا</div>';
+    return;
+  }
+  list.innerHTML = jobs.map(j => {
+    const [stLabel, stCls] = STATUS[j.status] || [j.status, 'b-queued'];
+    const prog = j.progress ?? 0;
+    const isActive = j.status === 'processing' || j.status === 'queued';
+    const actions = [];
+    if (j.output_url) actions.push(`<a class="play" href="${esc(j.output_url)}" target="_blank">▶ مشاهدة</a>`);
+    if (isActive) actions.push(`<button class="x" onclick="cancelJob('${j.id}')">⏹ إيقاف</button>`);
+    if (j.status === 'done' || j.status === 'failed' || j.status === 'canceled')
+      actions.push(`<button class="x" onclick="deleteJob('${j.id}')">🗑 حذف</button>`);
+    const ext = (j.filename || '').match(/\.(\w+)$/);
+    const emoji = {mp4:'🎞', mov:'🎥', avi:'📼', mkv:'📀'}[ext && ext[1]] || '🎬';
+    return `<div class="job">
+      <div class="thumb">${emoji}</div>
+      <div class="info">
+        <div class="name">${esc(j.filename || j.id)}</div>
+        <div class="meta">
+          <span>الاستوديو: ${esc(j.target_lang || '—')}</span>
+          <span>الجودة: ${esc(j.quality || '—')}</span>
+          <span>${esc(j.created_at || '')}</span>
+        </div>
+        ${j.status !== 'done' && j.status !== 'failed' && j.status !== 'canceled'
+          ? `<div class="stage">${esc(j.stage_message || '...')}</div>
+             <div class="bar"><div style="width:${prog}%"></div></div>`
+          : j.status === 'failed'
+            ? `<div class="stage" style="color:var(--red)">${esc(j.error || 'فشل المعالجة')}</div>`
+            : j.status === 'done'
+              ? `<div class="stage" style="color:var(--green)">✓ اكتمل بنجاح</div>`
+              : `<div class="stage" style="color:var(--muted)">تم الإلغاء</div>`}
+      </div>
+      <span class="badge ${stCls}">${stLabel}</span>
+      <div class="job-actions">${actions.join('')}</div>
+    </div>`;
+  }).join('');
+}
+
+function toast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  setTimeout(() => t.classList.remove('show'), 2500);
+}
+
+async function cancelJob(id) {
+  await api('/jobs/' + id + '/cancel', { method: 'POST' });
+  toast('جارٍ إيقاف المعالجة...');
+}
+
+async function deleteJob(id) {
+  await api('/jobs/' + id, { method: 'DELETE' });
+  toast('تم حذف الفيديو');
+  loadJobs();
+}
+
+async function clearJobs() {
+  if (!confirm('مسح كل المهام والملفات؟')) return;
+  await api('/jobs/clear', { method: 'POST' });
+  toast('تم مسح كل شيء');
+  loadJobs();
+}
+
+loadJobs();
+setInterval(loadJobs, 2000);
+</script>
+</body>
+</html>

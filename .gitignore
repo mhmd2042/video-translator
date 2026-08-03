@@ -1,0 +1,43 @@
+# --- Flutter / Dart ---
+app/.dart_tool/
+app/build/
+app/.flutter-plugins*
+app/.packages
+app/android/.gradle/
+app/android/local.properties
+app/android/key.properties
+app/android/app/*.jks
+app/android/app/*.keystore
+app/ios/Pods/
+app/ios/.symlinks/
+app/linux/flutter/ephemeral/
+app/macos/Flutter/ephemeral/
+app/windows/flutter/ephemeral/
+*.iml
+
+# --- Python ---
+venv/
+__pycache__/
+*.pyc
+*.egg-info/
+
+# --- Runtime data (uploaded videos, outputs, models) ---
+data/
+*.wav
+*.mp4
+*.srt
+!app/assets/**/*.mp4
+
+# --- OS / editors ---
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# --- Logs / secrets ---
+*.log
+.env
+
+# Android build outputs
+app/android/build/
