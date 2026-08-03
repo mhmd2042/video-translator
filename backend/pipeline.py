@@ -393,7 +393,7 @@ def burn_subtitles(
         if cancel_event and cancel_event.is_set():
             raise JobCancelled()
         proc = subprocess.Popen(
-            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
         )
         while proc.poll() is None:
             if cancel_event and cancel_event.is_set():
@@ -407,7 +407,8 @@ def burn_subtitles(
 
                 time.sleep(0.3)
         if proc.returncode != 0:
-            raise subprocess.CalledProcessError(proc.returncode, cmd)
+            _out, _err = proc.communicate()
+            raise subprocess.CalledProcessError(proc.returncode, cmd, _out, _err)
 
     # Try hardware encode first (much faster on weak CPUs with AMD VCE / Intel QSV)
     if VAAPI_DEVICE and Path(VAAPI_DEVICE).exists():

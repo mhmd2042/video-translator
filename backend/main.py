@@ -1,4 +1,5 @@
 import asyncio
+import subprocess
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -209,6 +210,14 @@ async def burn(request: Request):
 
     try:
         await asyncio.to_thread(_do_burn)
+    except subprocess.CalledProcessError as e:
+        return JSONResponse(
+            status_code=500,
+            content={
+                "error": str(e),
+                "stderr": e.stderr[-2000:] if e.stderr else None,
+            },
+        )
     except Exception as e:  # noqa: BLE001
         return JSONResponse(status_code=500, content={"error": str(e)})
 
