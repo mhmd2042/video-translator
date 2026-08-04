@@ -167,7 +167,7 @@ class ApiService {
   Future<void> _poll() async {
     try {
       final jobs = await fetchJobs();
-      if (!_listeners.isEmpty) {
+      if (_listeners.isNotEmpty) {
         for (final l in _listeners) {
           l(jobs);
         }
