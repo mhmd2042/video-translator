@@ -44,8 +44,10 @@ class LanguagePicker extends StatelessWidget {
             border: Border.all(color: AppColors.primary.withValues(alpha: 0.3)),
           ),
           padding: const EdgeInsets.symmetric(horizontal: 8),
-          child: DropdownButton<String>(
-            value: items.containsKey(value) ? value : items.keys.first,
+            child: DropdownButton<String>(
+            value: items.isEmpty
+                ? null
+                : (items.containsKey(value) ? value : items.keys.first),
             isExpanded: true,
             underline: const SizedBox.shrink(),
             dropdownColor: AppColors.surfaceLight,

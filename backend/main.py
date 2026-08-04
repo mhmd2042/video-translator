@@ -180,7 +180,11 @@ async def burn(request: Request):
     """Burn an already-translated SRT into a video (used by the on-device flow)."""
     form = await request.form()
     target_lang = str(form.get("target_lang") or "")
-    srt_text = str(form.get("srt") or "")
+    raw_srt = form.get("srt") or ""
+    if hasattr(raw_srt, "read"):
+        srt_text = (await raw_srt.read()).decode("utf-8", errors="replace")
+    else:
+        srt_text = str(raw_srt)
     files = form.getlist("files") or form.getlist("file")
     if not files:
         return JSONResponse(

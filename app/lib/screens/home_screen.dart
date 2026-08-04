@@ -52,11 +52,27 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _loadLanguages() async {
     try {
       final langs = await _api.fetchLanguages();
-      setState(() => _languages = langs);
+      setState(() => _languages = langs.isEmpty ? _fallbackLanguages : langs);
     } catch (_) {
-      _languages = const {};
+      setState(() => _languages = _fallbackLanguages);
     }
   }
+
+  static const Map<String, String> _fallbackLanguages = {
+    'auto': 'تلقائي (كشف تلقائي)',
+    'ar': 'العربية',
+    'en': 'English',
+    'fr': 'Français',
+    'es': 'Español',
+    'de': 'Deutsch',
+    'pt': 'Português',
+    'ru': 'Русский',
+    'tr': 'Türkçe',
+    'hi': 'हिन्दी',
+    'ur': 'اردو',
+    'fa': 'فارسی',
+    'id': 'Bahasa Indonesia',
+  };
 
   Future<void> _loadJobs() async {
     try {
