@@ -382,7 +382,10 @@ def burn_subtitles(
     cancel_event: Optional[threading.Event] = None,
 ):
     """Burn .srt subtitles into the video using hardware (VAAPI) encode with software fallback."""
-    srt_for_filter = str(srt_path).replace("\\", "/").replace(":", "\\:")
+    video_abs = str(video_path.resolve())
+    srt_abs = str(srt_path.resolve())
+    out_abs = str(output_path.resolve())
+    srt_for_filter = srt_abs.replace("\\", "/").replace(":", "\\:")
     escaped = srt_for_filter.replace("'", "\\'")
     vf = (
         f"subtitles='{escaped}':force_style='{_subtitle_style(target_lang)}'"
@@ -417,11 +420,11 @@ def burn_subtitles(
                 FFMPEG, "-y",
                 "-hwaccel", "vaapi",
                 "-hwaccel_device", VAAPI_DEVICE,
-                "-i", str(video_path),
+                "-i", video_abs,
                 "-vf", vf,
                 "-c:v", "h264_vaapi", "-preset", "fast",
                 "-c:a", "copy",
-                str(output_path),
+                out_abs,
             ])
             logger.info("Burned subtitles using VAAPI hardware encoder.")
             return
@@ -430,12 +433,12 @@ def burn_subtitles(
 
     vf_sw = f"subtitles='{escaped}':force_style='{_subtitle_style(target_lang)}'"
     _run([
-        FFMPEG, "-y", "-i", str(video_path),
+        FFMPEG, "-y", "-i", video_abs,
         "-vf", vf_sw,
         "-c:a", "copy",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
         "-c:s", "mov_text",
-        str(output_path),
+        out_abs,
     ])
 
 
