@@ -18,6 +18,7 @@ app/windows/flutter/ephemeral/
 # --- Python ---
 venv/
 __pycache__/
+s8/__pycache__/
 *.pyc
 *.egg-info/
 

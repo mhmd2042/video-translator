@@ -48,6 +48,10 @@ SUBTITLE_STYLE = (
 # Languages that need an RTL / Arabic glyph font
 RTL_LANGUAGES = {"ar", "fa", "ur", "he", "ps", "sd", "ug"}
 
+# Directory of .ttf fonts to feed libass directly (helps Android/Termux where
+# fontconfig is missing). Empty string = rely on the system fontconfig.
+FONTS_DIR = os.environ.get("FONTS_DIR", "")
+
 
 def _subtitle_style(target_lang: str) -> str:
     font = "Noto Sans Arabic" if target_lang in RTL_LANGUAGES else "DejaVu Sans"
@@ -387,8 +391,9 @@ def burn_subtitles(
     out_abs = str(output_path.resolve())
     srt_for_filter = srt_abs.replace("\\", "/").replace(":", "\\:")
     escaped = srt_for_filter.replace("'", "\\'")
+    fontsdir = f":fontsdir={FONTS_DIR}" if FONTS_DIR else ""
     vf = (
-        f"subtitles='{escaped}':force_style='{_subtitle_style(target_lang)}'"
+        f"subtitles='{escaped}'{fontsdir}:force_style='{_subtitle_style(target_lang)}'"
         ",format=nv12,hwupload"
     )
 
@@ -431,12 +436,13 @@ def burn_subtitles(
         except subprocess.CalledProcessError as e:
             logger.warning("VAAPI burn failed (%s), falling back to software x264", e)
 
-    vf_sw = f"subtitles='{escaped}':force_style='{_subtitle_style(target_lang)}'"
+    vf_sw = f"subtitles='{escaped}'{fontsdir}:force_style='{_subtitle_style(target_lang)}'"
     _run([
         FFMPEG, "-y", "-i", video_abs,
         "-vf", vf_sw,
+        "-map", "0:v:0", "-map", "0:a:0?",
         "-c:a", "copy",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-c:v", "libx264", "-preset", "faster", "-crf", "23",
         "-c:s", "mov_text",
         out_abs,
     ])

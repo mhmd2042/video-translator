@@ -39,6 +39,25 @@ class MainActivity : FlutterActivity() {
                         result.error("SAVE_FAILED", "could not save video to gallery", null)
                     }
                 }
+                "saveFile" -> {
+                    val path = call.argument<String>("path")
+                    val displayName = call.argument<String>("displayName")
+                    val mime = call.argument<String>("mime")
+                    if (path == null) {
+                        result.error("NO_PATH", "missing path", null)
+                        return@setMethodCallHandler
+                    }
+                    val saved = saveFileToDownloads(
+                        File(path),
+                        displayName ?: File(path).name,
+                        mime ?: "application/octet-stream"
+                    )
+                    if (saved != null) {
+                        result.success(saved)
+                    } else {
+                        result.error("SAVE_FAILED", "could not save file to downloads", null)
+                    }
+                }
                 "extractAudio" -> {
                     val videoPath = call.argument<String>("videoPath")
                     val outPath = call.argument<String>("outPath")
@@ -52,6 +71,48 @@ class MainActivity : FlutterActivity() {
                 }
                 else -> result.notImplemented()
             }
+        }
+    }
+
+    private fun saveFileToDownloads(source: File, displayName: String, mime: String): String? {
+        if (!source.exists()) return null
+        return try {
+            val resolver = contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, displayName)
+                put(MediaStore.Downloads.MIME_TYPE, mime)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.Downloads.RELATIVE_PATH, "Download/VideoTranslator")
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                } else {
+                    put(MediaStore.Downloads.DATA, "${source.parent}/$displayName")
+                }
+            }
+
+            val collection: Uri =
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI
+
+            val uri = resolver.insert(collection, values) ?: return null
+            resolver.openOutputStream(uri)?.use { output ->
+                FileInputStream(source).use { input ->
+                    input.copyTo(output)
+                }
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                "/storage/emulated/0/Download/VideoTranslator/$displayName"
+            } else {
+                "${source.parent}/$displayName"
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+            null
         }
     }
 
@@ -194,7 +255,7 @@ class MainActivity : FlutterActivity() {
             extractor.release()
 
             val resampled = resample(mono.toShortArray(), sampleRate, targetRate)
-            writeWav(File(wavPath), resampled, targetRate)
+            writeWav(File(wavPath), normalizeLoudness(resampled), targetRate)
             true
         } catch (e: Exception) {
             e.printStackTrace()
@@ -220,6 +281,34 @@ class MainActivity : FlutterActivity() {
             val a = input[idx.coerceAtMost(input.size - 1)].toDouble()
             val b = input[(idx + 1).coerceAtMost(input.size - 1)].toDouble()
             out[i] = (a + (b - a) * frac).toInt().toShort()
+        }
+        return out
+    }
+
+    /** Normalizes RMS loudness toward [target] (cap at [maxGain]) with peak limiting. */
+    private fun normalizeLoudness(
+        samples: ShortArray,
+        target: Double = 0.2,
+        maxGain: Double = 3.0,
+        peakLimit: Double = 0.89,
+    ): ShortArray {
+        if (samples.isEmpty()) return samples
+        var sumSq = 0.0
+        var peak = 0.0
+        for (s in samples) {
+            val v = s.toDouble() / 32768.0
+            sumSq += v * v
+            if (Math.abs(v) > peak) peak = Math.abs(v)
+        }
+        val rms = Math.sqrt(sumSq / samples.size)
+        if (rms < 1e-6) return samples
+        var gain = target / rms
+        if (peak * gain > peakLimit) gain = peakLimit / peak
+        if (gain > maxGain) gain = maxGain
+        val out = ShortArray(samples.size)
+        for (i in samples.indices) {
+            val v = samples[i].toDouble() * gain
+            out[i] = v.coerceIn(-32768.0, 32767.0).toInt().toShort()
         }
         return out
     }

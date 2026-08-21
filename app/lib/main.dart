@@ -1,11 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'screens/home_screen.dart';
 import 'theme.dart';
 
 void main() {
-  runApp(const VideoTranslatorApp());
+  runApp(const ProviderScope(child: VideoTranslatorApp()));
 }
 
 class VideoTranslatorApp extends StatelessWidget {

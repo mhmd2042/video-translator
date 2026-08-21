@@ -1,0 +1,1252 @@
+#!/usr/bin/env python3
+"""Minimal stdlib-only API server for the video-translator app (Galaxy S8 / Termux).
+
+Implements the endpoints the on-device (hybrid) flow needs:
+  GET  /health
+  GET  /languages
+  GET  /jobs
+  GET  /outputs/{file}
+  POST /translate-batch
+  POST /burn
+
+No external Python dependencies. ffmpeg (with libass) is invoked via subprocess.
+"""
+
+import collections
+import ipaddress
+import io
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime
+from email import policy
+from email.parser import BytesParser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+
+def datetime_now():
+    return datetime.now().strftime("%H:%M:%S")
+
+
+LOG_BUFFER = collections.deque(maxlen=600)
+SERVER_START = time.time()
+STATS = {"translations": 0, "segments": 0, "burns": 0, "downloads": 0, "errors": 0, "docs": 0}
+BURN_JOBS: dict = {}
+BURN_LOCK = threading.Lock()
+
+DATA_DIR = Path(os.environ.get("DATA_DIR", "./data"))
+UPLOADS_DIR = DATA_DIR / "uploads"
+OUTPUTS_DIR = DATA_DIR / "outputs"
+RAW_EN_DIR = DATA_DIR / "raw_en"  # TEMP diagnostic: whisper raw English dump
+DOC_INPUTS_DIR = DATA_DIR / "doc_inputs"
+DOC_OUTPUTS_DIR = DATA_DIR / "doc_outputs"
+UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+RAW_EN_DIR.mkdir(parents=True, exist_ok=True)
+DOC_INPUTS_DIR.mkdir(parents=True, exist_ok=True)
+DOC_OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+
+DOC_JOBS: dict = {}
+DOC_LOCK = threading.Lock()
+
+# --- SSE (Server-Sent Events) for real-time job push ---
+_sse_clients: list = []
+_sse_lock = threading.Lock()
+
+
+def sse_broadcast(event: str, data: str):
+    """Push an SSE event to all connected clients."""
+    payload = f"event: {event}\ndata: {data}\n\n".encode("utf-8")
+    dead = []
+    with _sse_lock:
+        for q in _sse_clients:
+            try:
+                q.put_nowait(payload)
+            except Exception:
+                dead.append(q)
+        for q in dead:
+            try:
+                _sse_clients.remove(q)
+            except ValueError:
+                pass
+
+
+def _sse_queue():
+    """Register a new SSE client and return its queue."""
+    import queue
+    q = queue.Queue(maxsize=64)
+    with _sse_lock:
+        _sse_clients.append(q)
+    return q
+
+# --- Auto-cleanup: remove old uploads/outputs and trim cache every hour ---
+_MAX_FILE_AGE_S = 86400  # 24 hours
+_MAX_CACHE_ENTRIES = 2000
+
+def _cleanup_old_files():
+    """Delete uploaded/output files older than _MAX_FILE_AGE_S and trim cache."""
+    while True:
+        time.sleep(3600)  # run every hour
+        now = time.time()
+        for d in (UPLOADS_DIR, OUTPUTS_DIR, DOC_INPUTS_DIR, DOC_OUTPUTS_DIR):
+            if not d.exists():
+                continue
+            for f in d.iterdir():
+                if f.is_file() and (now - f.stat().st_mtime) > _MAX_FILE_AGE_S:
+                    try:
+                        f.unlink()
+                    except OSError:
+                        pass
+        # Trim translate cache if too large
+        with _translate_lock:
+            if len(_translate_cache) > _MAX_CACHE_ENTRIES:
+                # keep most recent half
+                keys = list(_translate_cache.keys())
+                for k in keys[: len(keys) // 2]:
+                    _translate_cache.pop(k, None)
+
+threading.Thread(target=_cleanup_old_files, daemon=True).start()
+
+# client-facing token bucket for translation requests (capacity 40, refill 8/s)
+_TOKEN_BUCKET = {"tokens": 40.0, "last": time.time()}
+
+
+def _acquire_translate_token() -> bool:
+    with _translate_lock:
+        now = time.time()
+        _TOKEN_BUCKET["tokens"] = min(
+            40.0, _TOKEN_BUCKET["tokens"] + (now - _TOKEN_BUCKET["last"]) * 8.0
+        )
+        _TOKEN_BUCKET["last"] = now
+        if _TOKEN_BUCKET["tokens"] >= 1.0:
+            _TOKEN_BUCKET["tokens"] -= 1.0
+            return True
+        return False
+
+FFMPEG = os.environ.get("FFMPEG_PATH", "ffmpeg")
+PORT = int(os.environ.get("PORT", "8001"))
+FONTS_DIR = os.environ.get("FONTS_DIR", "/data/data/com.termux/files/usr/share/fonts/TTF")
+AUTH_TOKEN = os.environ.get("AUTH_TOKEN", "736008665mhmd")
+
+
+def _safe_name(name: str) -> str:
+    """Sanitize an uploaded filename: strip path, CR/LF and control chars."""
+    base = os.path.basename((name or "").replace("\\", "/"))
+    base = "".join(ch for ch in base if ch >= " " and ch != "\x7f")
+    return base or "file"
+
+SUBTITLE_STYLE = (
+    "FontName={font},FontSize=24,PrimaryColour=&H00FFFFFF,"
+    "SecondaryColour=&H000000FF,OutlineColour=&H80000000,BackColour=&H80000000,"
+    "Bold=1,Italic=0,BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=30"
+)
+
+RTL_LANGUAGES = {"ar", "fa", "ur", "he", "ps", "sd", "ug"}
+
+LANGUAGES = {
+    "ar": "العربية", "en": "English", "fr": "Français", "es": "Español",
+    "de": "Deutsch", "pt": "Português", "ru": "Русский", "tr": "Türkçe",
+    "it": "Italiano", "nl": "Nederlands", "ja": "日本語", "ko": "한국어",
+    "zh": "中文", "hi": "हिन्दी", "ur": "اردو", "fa": "فارسی",
+    "id": "Bahasa Indonesia", "vi": "Tiếng Việt", "th": "ไทย", "pl": "Polski",
+    "uk": "Українська", "he": "עברית", "el": "Ελληνικά", "sv": "Svenska",
+    "da": "Dansk", "no": "Norsk", "fi": "Suomi", "cs": "Čeština",
+    "ro": "Română", "hu": "Magyar", "bg": "Български", "az": "Azərbaycanca",
+    "kk": "Қазақша", "ta": "தமிழ்", "bn": "বাংলা", "ms": "Bahasa Melayu",
+    "tl": "Filipino", "is": "Íslenska", "sq": "Shqip", "lv": "Latviešu",
+    "lt": "Lietuvių", "et": "Eesti", "ka": "ქართული", "be": "Беларуская",
+    "sr": "Српски", "sk": "Slovenčina", "hr": "Hrvatski", "sl": "Slovenščina",
+    "hy": "Հայերեն", "mk": "Македонски", "mn": "Монгол",
+}
+
+
+def _subtitle_style(target_lang: str) -> str:
+    font = "Noto Naskh Arabic" if target_lang in RTL_LANGUAGES else "DejaVu Sans"
+    return SUBTITLE_STYLE.format(font=font)
+
+
+# ---------------------------------------------------------------------------
+# Translation (Google Translate free endpoint, no API key)
+# ---------------------------------------------------------------------------
+
+_translate_cache: dict = {}
+_translate_lock = threading.Lock()
+_TRANSLATE_CHUNK = 1400  # max chars per joined batch request
+_google_last = 0.0
+_GOOGLE_PACE = 0.5  # min seconds between Google requests (avoid 429 bursts)
+_google_blocked_until = 0.0  # skip Google until this time when 429 is seen
+_deepl_last = 0.0
+
+
+def _google_blocked() -> bool:
+    return time.time() < _google_blocked_until
+
+
+def _translate_raw(text: str, src: str, tgt: str) -> str:
+    """Translate one block of text (may contain newline-separated segments)."""
+    global _google_last, _google_blocked_until
+    if _google_blocked():
+        raise RuntimeError("google-rate-limited")
+    with _translate_lock:
+        wait = _google_last + _GOOGLE_PACE - time.time()
+        if wait > 0:
+            time.sleep(wait)
+        _google_last = time.time()
+    url = "https://translate.googleapis.com/translate_a/single"
+    body = urllib.parse.urlencode(
+        [("client", "gtx"), ("dt", "t"), ("sl", src), ("tl", tgt), ("q", text)]
+    ).encode("utf-8")
+    last_err = None
+    for attempt in range(5):
+        try:
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={
+                    "User-Agent": "Mozilla/5.0",
+                    "Content-Type": "application/x-www-form-urlencoded",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            out = "".join(seg[0] for seg in data[0] if seg and seg[0])
+            if out and out.strip():
+                return out
+        except urllib.error.HTTPError as e:
+            last_err = e
+            if e.code == 429:
+                _google_blocked_until = time.time() + 300  # re-check Google in 5 min
+                sleep = min(30, 2 ** attempt)
+                time.sleep(sleep)
+                continue
+            raise
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+    raise RuntimeError(f"الترجمة فشلت: {last_err}")
+
+
+_MYMEMORY_MAX = 480  # MyMemory hard limit is 500 chars per request
+
+
+def _translate_mymemory(text: str, src: str, tgt: str) -> str:
+    url = "https://api.mymemory.translated.net/get"
+    q = urllib.parse.urlencode({"q": text, "langpair": f"{src}|{tgt}"})
+    req = urllib.request.Request(f"{url}?{q}", headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    rd = data.get("responseData", {})
+    out = (rd.get("translatedText") or "").strip()
+    if not out:
+        raise RuntimeError(f"MyMemory فشل: {data.get('responseDetails', data)}")
+    return out
+
+
+def _translate_fallback(text: str, src: str, tgt: str) -> str:
+    """MyMemory fallback for joined multi-segment text. Splits into <=480-char
+    chunks on newline boundaries so segment alignment is preserved."""
+    lines = text.split("\n")
+    chunks, cur, cur_len = [], [], 0
+    for ln in lines:
+        if cur and cur_len + len(ln) + 1 > _MYMEMORY_MAX:
+            chunks.append("\n".join(cur))
+            cur, cur_len = [], 0
+        cur.append(ln)
+        cur_len += len(ln) + 1
+    if cur:
+        chunks.append("\n".join(cur))
+    out_parts = []
+    for ch in chunks:
+        if len(ch) <= _MYMEMORY_MAX:
+            out_parts.append(_translate_mymemory(ch, src, tgt))
+        else:
+            # single over-long line: split on words, translate, join with space
+            words, wcur, wlen = [], [], 0
+            for w in ch.split(" "):
+                if wcur and wlen + len(w) + 1 > _MYMEMORY_MAX:
+                    out_parts.append(_translate_mymemory(" ".join(wcur), src, tgt))
+                    wcur, wlen = [], 0
+                wcur.append(w)
+                wlen += len(w) + 1
+            if wcur:
+                out_parts.append(_translate_mymemory(" ".join(wcur), src, tgt))
+    return "\n".join(out_parts)
+
+
+# ---------------------------------------------------------------------------
+# Phone relay: translation requests are forwarded to the Android app, which
+# calls Google Translate over its own network (e.g. mobile LTE). This keeps
+# working when the server's public IP is rate-limited/blocked by providers.
+# ---------------------------------------------------------------------------
+
+_relay_hosts: list = []
+_relay_port = 8899
+_relay_lock = threading.Lock()
+_relay_last_error: str = ""
+_relay_fails = 0
+_relay_open_until = 0.0
+
+
+def _my_lan_ip() -> str:
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+        finally:
+            s.close()
+    except Exception:  # noqa: BLE001
+        return "127.0.0.1"
+
+
+_MY_LAN_NET = None
+try:
+    _MY_LAN_NET = ipaddress.ip_network(f"{_my_lan_ip()}/24", strict=False)
+except Exception:  # noqa: BLE001
+    pass
+
+
+def _relay_set(hosts: list, port: int) -> None:
+    """Register relay phones. Only same-LAN private addresses are kept so
+    remote clients registering as relays can't slow translations down."""
+    global _relay_hosts, _relay_port
+    with _relay_lock:
+        _relay_hosts = []
+        for h in (hosts or []):
+            if not isinstance(h, str) or not h.strip():
+                continue
+            try:
+                hip = ipaddress.ip_address(h.strip())
+                if _MY_LAN_NET and hip in _MY_LAN_NET:
+                    _relay_hosts.append(h.strip())
+            except ValueError:
+                continue
+        _relay_port = int(port or 8899)
+
+
+def _relay_hosts_snapshot():
+    with _relay_lock:
+        return list(_relay_hosts), _relay_port
+
+
+def _translate_relay(text: str, src: str, tgt: str) -> str:
+    """Forward one translation block to the phone relay (Google over LTE).
+    Circuit breaker: after 3 consecutive failures the relay is skipped for
+    120s so the server goes straight to its own direct Google."""
+    global _relay_last_error, _relay_fails, _relay_open_until
+    if time.time() < _relay_open_until:
+        raise RuntimeError("relay-circuit-open")
+    hosts, port = _relay_hosts_snapshot()
+    if not hosts:
+        raise RuntimeError("no-relay-registered")
+    last = None
+    body = json.dumps({"src": src, "tgt": tgt, "text": text}).encode("utf-8")
+    for host in hosts:
+        url = f"http://{host}:{port}/translate"
+        try:
+            req = urllib.request.Request(
+                url, data=body,
+                headers={"Content-Type": "application/json", "User-Agent": "s8-server"},
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            out = (data.get("text") or "").strip()
+            if out:
+                _relay_last_error = ""
+                _relay_fails = 0
+                return out
+            last = RuntimeError(f"relay empty reply from {host}")
+        except Exception as e:  # noqa: BLE001
+            last = e
+            _relay_last_error = f"{host}:{e}"
+    _relay_fails += 1
+    if _relay_fails >= 3:
+        _relay_open_until = time.time() + 120
+        _relay_fails = 0
+        _relay_last_error = "relay circuit open (skip 120s)"
+    raise RuntimeError(f"relay failed: {last}")
+
+
+def _translate_bing(text: str, src: str, tgt: str) -> str:
+    """Translate via deep-translator Microsoft Translator (free, no API key needed)."""
+    try:
+        from deep_translator import MicrosoftTranslator
+        if src == "auto":
+            src = "auto"
+        tr = MicrosoftTranslator(source=src, target=tgt)
+        out = tr.translate(text)
+        if out and out.strip():
+            return out.strip()
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(f"Bing translate failed: {e}") from e
+    raise RuntimeError("Bing translate returned empty")
+
+
+def _translate_all(text: str, src: str, tgt: str) -> str:
+    """Chain: DeepL API (if key set, works from blocked IPs) -> phone relay
+    -> direct Google -> Bing (via deep-translator) -> MyMemory."""
+    if _deepl_api_key():
+        try:
+            return _translate_deepl(text, src, tgt)
+        except Exception:
+            pass
+    try:
+        return _translate_relay(text, src, tgt)
+    except Exception:
+        pass
+    try:
+        return _translate_raw(text, src, tgt)
+    except Exception:
+        pass
+    try:
+        return _translate_bing(text, src, tgt)
+    except Exception:
+        pass
+    return _translate_fallback(text, src, tgt)
+
+
+# ---------------------------------------------------------------------------
+# DeepL API Free (api-free.deepl.com, ~500K chars/month, works from blocked IPs).
+# Key: env DEEPL_API_KEY or a file "<DATA_DIR>/deepl.key" (one line).
+# ---------------------------------------------------------------------------
+
+_deepl_key: str = os.environ.get("DEEPL_API_KEY", "").strip()
+_deepl_key_lock = threading.Lock()
+
+
+def _deepl_key_file() -> Path:
+    return DATA_DIR / "deepl.key"
+
+
+def _deepl_api_key() -> str:
+    global _deepl_key
+    if not _deepl_key:
+        try:
+            _deepl_key = _deepl_key_file().read_text(encoding="utf-8").strip()
+        except OSError:
+            pass
+    return _deepl_key
+
+
+def _deepl_set_key(key: str) -> None:
+    global _deepl_key
+    with _deepl_key_lock:
+        _deepl_key = (key or "").strip()
+        try:
+            _deepl_key_file().write_text(_deepl_key, encoding="utf-8")
+        except OSError as e:
+            LOG_BUFFER.append(f"{datetime_now()} deepl key save failed: {e}")
+
+
+_DEEPL_PACE = 1.2  # API Free is strict about rate limits
+
+
+def _translate_deepl(text: str, src: str, tgt: str) -> str:
+    global _deepl_last
+    key = _deepl_api_key()
+    with _translate_lock:
+        wait = _deepl_last + _DEEPL_PACE - time.time()
+        if wait > 0:
+            time.sleep(wait)
+        _deepl_last = time.time()
+    form = urllib.parse.urlencode({
+        "auth_key": key,
+        "text": text,
+        "target_lang": tgt,
+        "source_lang": "en" if src == "auto" else src,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api-free.deepl.com/v2/translate",
+        data=form,
+        headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": "Mozilla/5.0"},
+    )
+    with urllib.request.urlopen(req, timeout=40) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    trs = data.get("translations") or []
+    if not trs:
+        raise RuntimeError(f"DeepL فشل: {data}")
+    return (trs[0].get("text") or "").strip()
+
+
+def _has_translatable_chars(text: str) -> bool:
+    return bool(text.strip()) and bool(re.search(r"[^\W\d_]", text, re.UNICODE))
+
+
+# English slang/contraction expansion + de-censoring, applied BEFORE
+# translation so Google Translate sees the intended meaning (American movies
+# often use fast, contracted, informal and profane speech).
+_EN_SLANG = {
+    "gonna": "going to", "wanna": "want to", "gotta": "have to",
+    "gimme": "give me", "lemme": "let me", "dunno": "do not know",
+    "kinda": "kind of", "sorta": "sort of", "oughta": "ought to",
+    "outta": "out of", "whatcha": "what do you", "gotcha": "got you",
+    "betcha": "bet you", "y'know": "you know", "c'mon": "come on",
+    "aight": "alright", "y'all": "you all", "'cause": "because",
+    "'em": "them", "ain't": "is not", "cuz": "because",
+    "howdy": "hello",
+}
+_EN_SLANG_RE = re.compile(
+    r"(?<!\w)(" + "|".join(re.escape(w) for w in sorted(_EN_SLANG, key=len, reverse=True)) + r")(?!\w)",
+    re.IGNORECASE,
+)
+_EN_CENSORED = {
+    "f**k": "fuck", "f*ck": "fuck", "s**t": "shit", "sh*t": "shit",
+    "b**ch": "bitch", "b*tch": "bitch", "a**": "ass", "a*s*s": "ass",
+    "d*mn": "damn", "h*ll": "hell", "d*ck": "dick", "p*ssy": "pussy",
+    "c*nt": "cunt", "n*gga": "nigga", "n*gger": "nigger",
+}
+_EN_CENSORED_RE = re.compile(
+    r"(?<!\w)(" + "|".join(re.escape(w) for w in sorted(_EN_CENSORED, key=len, reverse=True)) + r")(?!\w)",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_english(text: str) -> bool:
+    ascii_letters = sum(1 for c in text if c.isascii() and c.isalpha())
+    total = sum(1 for c in text if c.isalpha())
+    return total > 0 and ascii_letters / total >= 0.85
+
+
+def normalize_english(text: str) -> str:
+    text = _EN_SLANG_RE.sub(lambda m: _EN_SLANG[m.group(1).lower()], text)
+    text = _EN_CENSORED_RE.sub(lambda m: _EN_CENSORED[m.group(1).lower()], text)
+    return text
+
+
+def translate_segments(segments: list, src: str, tgt: str, on_progress=None) -> dict:
+    """Translate many segments with context: adjacent segments are joined with
+    newlines so Google Translate sees a full paragraph, not isolated fragments.
+    Returns {id: translated_text}."""
+    is_en = src == "en"
+    results: dict = {}
+    pending: list = []
+    for item in segments:
+        iid = item.get("id")
+        text = str(item.get("text") or "").strip()
+        if src == "auto":
+            is_en = _looks_like_english(text)
+        if is_en:
+            text = normalize_english(text)
+        if not _has_translatable_chars(text) or src == tgt:
+            results[iid] = text
+            continue
+        pending.append((iid, text))
+
+    batches: list = []
+    cur: list = []
+    cur_len = 0
+    for pair in pending:
+        add = len(pair[1]) + 1
+        if cur and cur_len + add > _TRANSLATE_CHUNK:
+            batches.append(cur)
+            cur, cur_len = [], 0
+        cur.append(pair)
+        cur_len += add
+    if cur:
+        batches.append(cur)
+
+    total = len(batches)
+    for batch_index, batch in enumerate(batches):
+        joined = "\n".join(t for _, t in batch)
+        cache_key = f"{src}|{tgt}|{joined}"
+        with _translate_lock:
+            cached = _translate_cache.get(cache_key)
+        if cached is not None:
+            translated = cached
+        else:
+            translated = _translate_all(joined, src, tgt)
+            with _translate_lock:
+                _translate_cache[cache_key] = translated
+
+        parts = translated.split("\n")
+        if len(parts) == len(batch) + 1 and not parts[-1].strip():
+            parts = parts[:-1]
+        if len(parts) == len(batch):
+            for (iid, _orig), tr in zip(batch, parts):
+                results[iid] = tr.strip()
+        else:
+            for iid, text in batch:
+                key = f"{src}|{tgt}|{text}"
+                with _translate_lock:
+                    cached = _translate_cache.get(key)
+                if cached is not None:
+                    results[iid] = cached
+                    continue
+                tr = _translate_all(text, src, tgt)
+                with _translate_lock:
+                    _translate_cache[key] = tr
+                results[iid] = tr.strip()
+        if on_progress and total:
+            on_progress(int((batch_index + 1) * 100 / total))
+    return results
+
+
+# ---------------------------------------------------------------------------
+# ffmpeg burn
+# ---------------------------------------------------------------------------
+
+def burn_srt(video_path: Path, srt_text: str, target_lang: str, output_path: Path) -> Path:
+    srt_path = UPLOADS_DIR / f"{output_path.stem}.srt"
+    srt_path.write_text(srt_text, encoding="utf-8")
+
+    video_abs = str(video_path.resolve())
+    srt_abs = str(srt_path.resolve())
+    srt_for_filter = srt_abs.replace("\\", "/").replace(":", "\\:")
+    escaped = srt_for_filter.replace("'", "\\'")
+    fontsdir = f":fontsdir={FONTS_DIR}" if os.path.isdir(FONTS_DIR) else ""
+    vf = f"subtitles='{escaped}'{fontsdir}:force_style='{_subtitle_style(target_lang)}'"
+
+    cmd = [
+        FFMPEG, "-y", "-i", video_abs,
+        "-vf", vf,
+        "-map", "0:v:0", "-map", "0:a:0?",
+        "-c:a", "copy",
+        "-c:v", "libx264", "-preset", "slow", "-crf", "18",
+        "-c:s", "mov_text",
+        str(output_path),
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    _out, err = proc.communicate()
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg exit {proc.returncode}: {err[-1500:]}")
+    output_path.chmod(0o644)
+    return output_path
+
+
+# ---------------------------------------------------------------------------
+# Novels (txt/epub) + manga/manhwa pages — on-device doc translation jobs
+# ---------------------------------------------------------------------------
+
+DOC_OUTPUT_EXTS = {
+    "novel": {"txt": ".txt", "epub": ".epub"},
+    "manga": {"zip": ".zip"},
+}
+
+
+def _doc_job_set(job_id, **kw):
+    with DOC_LOCK:
+        if job_id in DOC_JOBS:
+            DOC_JOBS[job_id].update(kw)
+
+
+def _run_doc_job(job_id, kind):
+    from doc_translator import translate_txt, translate_epub, translate_manga_page
+
+    def progress(p):
+        _doc_job_set(job_id, progress=p,
+                     stage_message=f"المعالجة... {p}%")
+
+    try:
+        _doc_job_set(job_id, status="working", stage_message="بدء المعالجة...")
+        job = DOC_JOBS[job_id]
+        input_path = Path(job["input_path"])
+        output_name = job["output_name"]
+        output_path = DOC_OUTPUTS_DIR / output_name
+        src = job["source_lang"]
+        tgt = job["target_lang"]
+
+        if kind == "novel":
+            fmt = job["input_format"]
+            raw = input_path.read_bytes()
+            if fmt == "txt":
+                out = translate_txt(raw, src, tgt, on_progress=progress)
+            else:
+                out = translate_epub(raw, src, tgt, on_progress=progress)
+            output_path.write_bytes(out)
+            output_path.chmod(0o644)
+        else:
+            import zipfile
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+            pages = job["pages"]  # list of (name, data)
+            out_zip = zipfile.ZipFile(str(output_path), "w", zipfile.ZIP_DEFLATED)
+            total = max(1, len(pages))
+            n_workers = min(4, total)
+            done = 0
+            try:
+                if n_workers <= 1:
+                    for i, (name, data) in enumerate(pages):
+                        new = translate_manga_page(data, src, tgt)
+                        out_zip.writestr(name, new)
+                        done += 1
+                        progress(int(done * 100 / total))
+                else:
+                    results: dict = {}
+                    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                        futs = {
+                            pool.submit(translate_manga_page, data, src, tgt): name
+                            for name, data in pages
+                        }
+                        for fut in as_completed(futs):
+                            name = futs[fut]
+                            results[name] = fut.result()
+                    for name, data in pages:
+                        out_zip.writestr(name, results[name])
+                        done += 1
+                        progress(int(done * 100 / total))
+            finally:
+                out_zip.close()
+            output_path.chmod(0o644)
+
+        STATS["docs"] += 1
+        _doc_job_set(job_id, status="done", progress=100,
+                     stage_message="اكتملت الترجمة",
+                     output_url=f"/doc-outputs/{output_name}",
+                     finished_at=datetime.now().isoformat())
+        with DOC_LOCK:
+            jj = dict(DOC_JOBS.get(job_id, {}))
+            jj.pop("pages", None)
+        sse_broadcast("doc-update", json.dumps(jj, ensure_ascii=False))
+    except Exception as e:  # noqa: BLE001
+        self_logger_error(job_id, e)
+        with DOC_LOCK:
+            jj = dict(DOC_JOBS.get(job_id, {}))
+            jj.pop("pages", None)
+        sse_broadcast("doc-update", json.dumps(jj, ensure_ascii=False))
+
+
+def self_logger_error(job_id, e):
+    line = f"{datetime_now()} ERROR doc-{job_id}: {e}"
+    LOG_BUFFER.append(line)
+    print(line, flush=True)
+    STATS["errors"] += 1
+    _doc_job_set(job_id, status="failed", error=str(e),
+                 finished_at=datetime.now().isoformat())
+
+
+# ---------------------------------------------------------------------------
+# HTTP handlers
+# ---------------------------------------------------------------------------
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "VideoTranslator-S8/1.0"
+
+    # ---- helpers ----
+
+    def _send(self, code: int, body: bytes, ctype: str = "application/json; charset=utf-8"):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def _json(self, code: int, obj):
+        self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+    def _read_json(self):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            return json.loads(self.rfile.read(length))
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _parse_multipart(self):
+        ctype = self.headers.get("Content-Type", "")
+        m = re.search(r"boundary=([^;]+)", ctype)
+        if not m:
+            return None
+        boundary = m.group(1).strip().strip('"')
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length)
+        msg = BytesParser(policy=policy.default).parsebytes(
+            b"Content-Type: multipart/form-data; boundary=" + boundary.encode() + b"\r\n\r\n" + raw
+        )
+        fields = {}
+        files = []
+        for part in msg.iter_parts():
+            if part.get_content_disposition() != "form-data":
+                continue
+            name = part.get_param("name", header="content-disposition")
+            filename = part.get_filename()
+            if filename:
+                files.append({"name": name, "filename": filename, "data": part.get_payload(decode=True) or b""})
+            else:
+                payload = part.get_payload(decode=True) or b""
+                try:
+                    fields[name] = payload.decode("utf-8")
+                except UnicodeDecodeError:
+                    fields[name] = payload.decode("utf-8", errors="replace")
+        return {"fields": fields, "files": files}
+
+    def _authorized(self) -> bool:
+        """All mutations require the shared token (header or ?token=)."""
+        header = self.headers.get("X-Auth-Token", "")
+        if header == AUTH_TOKEN:
+            return True
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        return query.get("token", [""])[0] == AUTH_TOKEN
+
+    def _send_file(self, fp: Path, ctype: str, name: str | None = None):
+        """Stream a file to the client in chunks (no full read into RAM)."""
+        size = fp.stat().st_size
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(size))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        if name:
+            self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+        self.end_headers()
+        with open(fp, "rb") as fh:
+            shutil.copyfileobj(fh, self.wfile, length=1024 * 1024)
+
+    # ---- routes ----
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "*")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self):
+        path = urllib.parse.urlparse(self.path).path
+        sensitive = (path == "/" or path == "/dashboard" or path == "/logs"
+                     or path == "/jobs" or path == "/doc-jobs"
+                     or path == "/deepl-status"
+                     or path.startswith("/doc-outputs/") or path.startswith("/outputs/"))
+        if sensitive and self.headers.get("X-Auth-Token") != AUTH_TOKEN:
+            return self._json(401, {"error": "unauthorized"})
+        if path == "/health":
+            return self._json(200, {"status": "ok", "uptime_s": int(time.time() - SERVER_START)})
+        if path == "/languages":
+            return self._json(200, LANGUAGES)
+        if path == "/jobs":
+            with BURN_LOCK:
+                jobs = list(BURN_JOBS.values())
+            return self._json(200, jobs)
+        if path == "/doc-jobs":
+            with DOC_LOCK:
+                jobs = []
+                for j in DOC_JOBS.values():
+                    jj = dict(j)
+                    jj.pop("pages", None)
+                    jobs.append(jj)
+            return self._json(200, jobs)
+        if path.startswith("/doc-outputs/"):
+            name = path[len("/doc-outputs/"):]
+            if "/" in name or name in ("", "."):
+                return self._json(404, {"error": "not found"})
+            fp = DOC_OUTPUTS_DIR / name
+            if not fp.exists():
+                return self._json(404, {"error": "file not found"})
+            STATS["downloads"] += 1
+            ext = os.path.splitext(name)[1].lower()
+            ctype = "application/zip" if ext == ".zip" else "application/epub+zip" \
+                if ext == ".epub" else "text/plain; charset=utf-8"
+            return self._send_file(fp, ctype)
+        if path == "/logs":
+            return self._json(200, {
+                "lines": list(LOG_BUFFER),
+                "uptime_s": int(time.time() - SERVER_START),
+                "stats": STATS,
+                "uploads": len(list(UPLOADS_DIR.glob("*"))),
+                "outputs": len(list(OUTPUTS_DIR.glob("*"))),
+            })
+        if path == "/relay":
+            hosts, port = _relay_hosts_snapshot()
+            return self._json(200, {
+                "hosts": hosts,
+                "port": port,
+                "last_error": _relay_last_error,
+            })
+        if path == "/events":
+            return self._sse_stream()
+        if path == "/deepl-status":
+            key = _deepl_api_key()
+            return self._json(200, {"key_set": bool(key), "key_preview": f"{key[:6]}...{key[-4:]}" if key else ""})
+        if path.startswith("/outputs/"):
+            name = path[len("/outputs/"):]
+            if "/" in name or name in ("", "."):
+                return self._json(404, {"error": "not found"})
+            fp = OUTPUTS_DIR / name
+            if not fp.exists():
+                return self._json(404, {"error": "file not found"})
+            STATS["downloads"] += 1
+            return self._send_file(fp, "video/mp4")
+        if path == "/" or path == "/dashboard":
+            return self._send(200, DASHBOARD_HTML.encode("utf-8"), "text/html; charset=utf-8")
+        return self._json(404, {"error": "not found"})
+
+    def do_POST(self):
+        if not self._authorized():
+            try:
+                ln = int(self.headers.get("Content-Length", "0") or "0")
+                if ln > 0:
+                    self.rfile.read(ln)
+            except Exception:
+                pass
+            return self._json(401, {"error": "unauthorized"})
+        path = urllib.parse.urlparse(self.path).path
+        if path == "/translate-batch":
+            return self._translate_batch()
+        if path == "/set-relay":
+            body = self._read_json()
+            if not body:
+                return self._json(400, {"error": "invalid body"})
+            hosts = body.get("hosts") or []
+            port = body.get("port") or 8899
+            if not hosts:
+                return self._json(400, {"error": "missing hosts"})
+            _relay_set(hosts, int(port))
+            return self._json(200, {"ok": True, "hosts": hosts, "port": int(port)})
+        if path == "/set-deepl-key":
+            body = self._read_json()
+            if not body:
+                return self._json(400, {"error": "invalid body"})
+            key = body.get("key") or ""
+            if not key.strip():
+                return self._json(400, {"error": "missing key"})
+            _deepl_set_key(key.strip())
+            return self._json(200, {"ok": True, "key": f"{key.strip()[:6]}...{key.strip()[-4:]}", "stored": _deepl_key_file().name})
+        if path == "/deepl-status":
+            key = _deepl_api_key()
+            return self._json(200, {"key_set": bool(key), "key_preview": f"{key[:6]}...{key[-4:]}" if key else ""})
+        if path == "/burn":
+            return self._burn()
+        if path == "/translate-novel":
+            return self._translate_novel()
+        if path == "/translate-manga":
+            return self._translate_manga()
+        if path == "/doc-delete":
+            return self._doc_delete()
+        if path == "/upload":
+            return self._json(200, {"jobs": [], "note": "upload pipeline not available on this server; use on-device transcription"})
+        return self._json(404, {"error": "not found"})
+
+    def _translate_batch(self):
+        body = self._read_json()
+        if not body:
+            return self._json(400, {"error": "invalid json"})
+        source_lang = str(body.get("source_lang") or "auto")
+        target_lang = str(body.get("target_lang") or "ar")
+        segments = body.get("segments") or []
+        if not isinstance(segments, list) or not segments:
+            return self._json(400, {"error": "no segments"})
+        if not _acquire_translate_token():
+            return self._json(429, {"error": "rate limited, try again shortly"})
+        # TEMP diagnostic: dump the raw (pre-translation) segments whisper produced
+        raw_path = RAW_EN_DIR / f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{target_lang}.json"
+        raw_path.write_text(json.dumps(segments, ensure_ascii=False, indent=1), encoding="utf-8")
+        self.log_message("RAW-EN %d segments %s src=%s", len(segments), raw_path.name, source_lang)
+        try:
+            translated = translate_segments(segments, source_lang, target_lang)
+            STATS["translations"] += 1
+            STATS["segments"] += len(translated)
+        except Exception as e:  # noqa: BLE001
+            self._record_error(f"translate-batch: {e}")
+            return self._json(502, {"error": str(e)})
+        results = [{"id": iid, "text": translated.get(iid, "")} for iid in translated]
+        return self._json(200, {"translations": results})
+
+    def _burn(self):
+        form = self._parse_multipart()
+        if not form:
+            return self._json(400, {"error": "invalid multipart"})
+        target_lang = str(form["fields"].get("target_lang") or "ar")
+        source_lang = str(form["fields"].get("source_lang") or "auto")
+        job_id = str(form["fields"].get("job_id") or uuid.uuid4().hex[:12])
+        srt_text = str(form["fields"].get("srt") or "")
+        files = form["files"]
+        if not files:
+            return self._json(400, {"error": "no files provided"})
+        if not srt_text.strip():
+            return self._json(400, {"error": "no srt provided"})
+
+        video = files[0]
+        ext = os.path.splitext(_safe_name(video["filename"]))[1] or ".mp4"
+        video_path = UPLOADS_DIR / f"{job_id}{ext}"
+        video_path.write_bytes(video["data"])
+
+        output_name = f"{job_id}_burned.mp4"
+        output_path = OUTPUTS_DIR / output_name
+        now = datetime.now()
+        with BURN_LOCK:
+            BURN_JOBS[job_id] = {
+                "id": job_id,
+                "filename": _safe_name(video["filename"]),
+                "source_lang": source_lang,
+                "target_lang": target_lang,
+                "quality": "fast",
+                "status": "burning",
+                "progress": 75,
+                "stage_message": "حرق الترجمة على الخادم...",
+                "error": None,
+                "output_url": None,
+                "created_at": now.isoformat(),
+                "finished_at": None,
+            }
+
+        def worker():
+            try:
+                burn_srt(video_path, srt_text, target_lang, output_path)
+                STATS["burns"] += 1
+                with BURN_LOCK:
+                    BURN_JOBS[job_id].update(
+                        status="done",
+                        progress=100,
+                        stage_message="اكتملت الترجمة",
+                        output_url=f"/outputs/{output_name}",
+                        finished_at=datetime.now().isoformat(),
+                    )
+                sse_broadcast("job-update", json.dumps(BURN_JOBS[job_id], ensure_ascii=False))
+            except Exception as e:  # noqa: BLE001
+                self._record_error(f"burn {job_id}: {e}")
+                with BURN_LOCK:
+                    BURN_JOBS[job_id].update(
+                        status="failed",
+                        error=str(e),
+                        finished_at=datetime.now().isoformat(),
+                    )
+                sse_broadcast("job-update", json.dumps(BURN_JOBS[job_id], ensure_ascii=False))
+
+        threading.Thread(target=worker, daemon=True).start()
+        sse_broadcast("job-update", json.dumps(BURN_JOBS[job_id], ensure_ascii=False))
+        return self._json(200, {"job_id": job_id, "status": "burning"})
+
+    def _translate_novel(self):
+        form = self._parse_multipart()
+        if not form:
+            return self._json(400, {"error": "invalid multipart"})
+        source_lang = str(form["fields"].get("source_lang") or "auto")
+        target_lang = str(form["fields"].get("target_lang") or "ar")
+        files = form["files"]
+        if not files:
+            return self._json(400, {"error": "no file"})
+        f = files[0]
+        name = _safe_name(f["filename"])
+        ext = os.path.splitext(name)[1].lower()
+        if ext not in (".txt", ".epub"):
+            return self._json(400, {"error": "only .txt or .epub supported"})
+        job_id = uuid.uuid4().hex[:12]
+        input_path = DOC_INPUTS_DIR / f"{job_id}{ext}"
+        input_path.write_bytes(f["data"])
+        output_base = f"{job_id}_{target_lang}"
+        with DOC_LOCK:
+            DOC_JOBS[job_id] = {
+                "id": job_id, "type": "novel", "filename": name,
+                "source_lang": source_lang, "target_lang": target_lang,
+                "status": "queued", "progress": 0,
+                "stage_message": "في الانتظار...", "error": None,
+                "output_url": None, "output_name": f"{output_base}.{ext[1:]}",
+                "input_path": str(input_path), "input_format": ext[1:],
+                "created_at": datetime.now().isoformat(), "finished_at": None,
+            }
+        threading.Thread(target=_run_doc_job, args=(job_id, "novel"), daemon=True).start()
+        return self._json(200, {"job_id": job_id, "status": "queued"})
+
+    def _translate_manga(self):
+        form = self._parse_multipart()
+        if not form:
+            return self._json(400, {"error": "invalid multipart"})
+        source_lang = str(form["fields"].get("source_lang") or "en")
+        target_lang = str(form["fields"].get("target_lang") or "ar")
+        files = form["files"]
+        if not files:
+            return self._json(400, {"error": "no images"})
+        import zipfile as _zf
+        pages = []
+        name = ""
+        for f in files:
+            fname = _safe_name(f["filename"])
+            ext = os.path.splitext(fname)[1].lower()
+            if ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
+                pages.append((fname or f"page_{len(pages)}.png", f["data"]))
+            elif ext == ".zip":
+                name = fname
+                with _zf.ZipFile(io.BytesIO(f["data"])) as z:
+                    for n in z.namelist():
+                        if n.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp")):
+                            pages.append((os.path.basename(n), z.read(n)))
+        if not pages:
+            return self._json(400, {"error": "no supported images found"})
+        job_id = uuid.uuid4().hex[:12]
+        with DOC_LOCK:
+            DOC_JOBS[job_id] = {
+                "id": job_id, "type": "manga", "filename": name or f"{len(pages)} صفحة",
+                "source_lang": source_lang, "target_lang": target_lang,
+                "status": "queued", "progress": 0,
+                "stage_message": "في الانتظار...", "error": None,
+                "output_url": None, "output_name": f"{job_id}_{target_lang}.zip",
+                "input_path": "", "input_format": "zip", "pages": pages,
+                "page_count": len(pages),
+                "created_at": datetime.now().isoformat(), "finished_at": None,
+            }
+        threading.Thread(target=_run_doc_job, args=(job_id, "manga"), daemon=True).start()
+        return self._json(200, {"job_id": job_id, "status": "queued", "pages": len(pages)})
+
+    def _doc_delete(self):
+        body = self._read_json()
+        if not body or not body.get("id"):
+            return self._json(400, {"error": "missing id"})
+        job_id = str(body["id"])
+        with DOC_LOCK:
+            job = DOC_JOBS.pop(job_id, None)
+        if job:
+            try:
+                Path(job.get("input_path") or "").unlink(missing_ok=True)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                (DOC_OUTPUTS_DIR / (job.get("output_name") or "")).unlink(missing_ok=True)
+            except Exception:  # noqa: BLE001
+                pass
+        return self._json(200, {"ok": True})
+
+    def log_message(self, fmt, *args):
+        try:
+            ip = self.client_address[0]
+            line = f"{datetime_now()} {ip} {fmt % args}"
+            LOG_BUFFER.append(line)
+            print(line, flush=True)
+        except Exception as e:  # noqa: BLE001
+            print(f"log_error: {e}", flush=True)
+
+    def _record_error(self, msg: str):
+        STATS["errors"] += 1
+        line = f"{datetime_now()} ERROR {msg}"
+        LOG_BUFFER.append(line)
+        print(line, flush=True)
+
+    def _sse_stream(self):
+        """Long-lived SSE connection that pushes job updates to the client."""
+        q = _sse_queue()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        try:
+            self.wfile.write(b"event: connected\ndata: {}\n\n")
+            self.wfile.flush()
+            while True:
+                try:
+                    chunk = q.get(timeout=30)
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                except Exception:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+        except (BrokenPipeError, OSError):
+            pass
+        finally:
+            with _sse_lock:
+                try:
+                    _sse_clients.remove(q)
+                except ValueError:
+                    pass
+
+
+DASHBOARD_HTML = """<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>لوحة خادم المترجم</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: "Noto Naskh Arabic", "Segoe UI", Tahoma, sans-serif; background: #0f172a; color: #e2e8f0; padding: 16px; }
+  h1 { font-size: 22px; margin-bottom: 4px; }
+  .sub { color: #94a3b8; font-size: 13px; margin-bottom: 16px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-bottom: 16px; }
+  .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 12px; text-align: center; }
+  .card .num { font-size: 24px; font-weight: 800; }
+  .card .lbl { font-size: 12px; color: #94a3b8; margin-top: 2px; }
+  .card.green .num { color: #4ade80; } .card.blue .num { color: #60a5fa; }
+  .card.amber .num { color: #fbbf24; } .card.red .num { color: #f87171; }
+  .panel { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 12px; margin-bottom: 16px; }
+  .panel h2 { font-size: 15px; margin-bottom: 8px; color: #cbd5e1; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: right; padding: 6px 8px; border-bottom: 1px solid #334155; }
+  th { color: #94a3b8; font-weight: 600; }
+  td.time { color: #64748b; direction: ltr; white-space: nowrap; }
+  td.err { color: #f87171; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: #4ade80; margin-left: 6px; }
+  #status { font-weight: 700; }
+  #log { max-height: 60vh; overflow-y: auto; }
+</style>
+</head>
+<body>
+  <h1>لوحة خادم المترجم <span id="status"></span></h1>
+  <div class="sub" id="uptime">...</div>
+
+  <div class="cards">
+    <div class="card blue"><div class="num" id="s-trans">-</div><div class="lbl">عمليات الترجمة</div></div>
+    <div class="card blue"><div class="num" id="s-seg">-</div><div class="lbl">مقطع مترجم</div></div>
+    <div class="card green"><div class="num" id="s-burn">-</div><div class="lbl">عمليات الحرق</div></div>
+    <div class="card green"><div class="num" id="s-dl">-</div><div class="lbl">تنزيلات</div></div>
+    <div class="card amber"><div class="num" id="s-up">-</div><div class="lbl">ملفات مرفوعة</div></div>
+    <div class="card amber"><div class="num" id="s-out">-</div><div class="lbl">ملفات ناتجة</div></div>
+    <div class="card red"><div class="num" id="s-err">-</div><div class="lbl">أخطاء</div></div>
+  </div>
+
+  <div class="panel">
+    <h2>السجل المباشر</h2>
+    <table>
+      <thead><tr><th style="width:90px">الوقت</th><th>الحدث</th></tr></thead>
+      <tbody id="log"></tbody>
+    </table>
+  </div>
+
+<script>
+const esc = (s) => s.replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function fmtUptime(s) {
+  const d = Math.floor(s/86400), h = Math.floor(s%86400/3600), m = Math.floor(s%3600/60);
+  return 'يعمل منذ ' + (d ? d + ' يوم ' : '') + h + ' ساعة ' + m + ' دقيقة';
+}
+async function refresh() {
+  try {
+    const r = await fetch('/logs');
+    const j = await r.json();
+    document.getElementById('status').innerHTML = '<span class="dot"></span>متصل';
+    document.getElementById('uptime').textContent = fmtUptime(j.uptime_s) + ' — الخادم يستجيب';
+    document.getElementById('s-trans').textContent = j.stats.translations;
+    document.getElementById('s-seg').textContent = j.stats.segments;
+    document.getElementById('s-burn').textContent = j.stats.burns;
+    document.getElementById('s-dl').textContent = j.stats.downloads;
+    document.getElementById('s-up').textContent = j.uploads;
+    document.getElementById('s-out').textContent = j.outputs;
+    document.getElementById('s-err').textContent = j.stats.errors;
+    const tbody = document.getElementById('log');
+    const rows = j.lines.slice(-80).reverse().map((l) => {
+      const parts = l.split(' ');
+      const time = parts.length >= 2 ? parts[0] + ' ' + parts[1] : l;
+      const rest = parts.slice(2).join(' ');
+      const isErr = /ERROR|400|404|500|502/.test(rest);
+      return '<tr><td class="time">' + esc(time) + '</td><td class="' + (isErr ? 'err' : '') + '">' + esc(rest) + '</td></tr>';
+    }).join('');
+    tbody.innerHTML = rows;
+  } catch (e) {
+    document.getElementById('status').innerHTML = '<span class="dot" style="background:#f87171"></span>غير متصل';
+    document.getElementById('uptime').textContent = 'تعذر الاتصال بالخادم';
+  }
+}
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>"""
+
+
+def main():
+    ThreadingHTTPServer.allow_reuse_address = True
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    print(f"S8 server listening on 0.0.0.0:{PORT}", flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

@@ -64,7 +64,7 @@ class JobCard extends StatelessWidget {
               ClipRRect(
                 borderRadius: BorderRadius.circular(8),
                 child: LinearProgressIndicator(
-                  value: job.progress / 100,
+                  value: job.progress > 0 ? job.progress / 100 : null,
                   minHeight: 8,
                   backgroundColor: AppColors.surfaceLight,
                   color: _progressColor,

@@ -1,12 +1,12 @@
 import 'package:flutter/material.dart';
 
 class AppColors {
-  static const primary = Color(0xFF7C4DFF);
-  static const secondary = Color(0xFF00E5FF);
-  static const accent = Color(0xFFFF3D71);
-  static const bg = Color(0xFF0F0F1E);
-  static const surface = Color(0xFF1A1B2E);
-  static const surfaceLight = Color(0xFF242640);
+  static const primary = Color(0xFFE53935);
+  static const secondary = Color(0xFF1E88E5);
+  static const accent = Color(0xFF2962FF);
+  static const bg = Color(0xFF09090D);
+  static const surface = Color(0xFF14141C);
+  static const surfaceLight = Color(0xFF1D1D28);
   static const success = Color(0xFF2EE6A8);
   static const warning = Color(0xFFFFB300);
   static const danger = Color(0xFFFF5252);

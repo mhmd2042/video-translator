@@ -16,7 +16,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 1.0.0+1
+version: 1.2.0+3
 
 environment:
   sdk: ^3.12.1
@@ -35,14 +35,13 @@ dependencies:
   # Use with the CupertinoIcons class for iOS style icons.
   cupertino_icons: ^1.0.8
   http: ^1.2.2
-  web_socket_channel: ^3.0.1
   file_picker: ^8.1.4
   path_provider: ^2.1.4
-  intl: ^0.20.2
   flutter_localizations:
     sdk: flutter
   shared_preferences: ^2.5.5
   whisper_kit: ^0.3.1
+  flutter_riverpod: ^2.6.1
 
 dev_dependencies:
   flutter_test:
@@ -65,6 +64,10 @@ flutter:
   # included with your application, so that you can use the icons in
   # the material Icons class.
   uses-material-design: true
+
+  assets:
+    - assets/app_logo.png
+    - assets/logo_master.png
 
   # To add assets to your application, add an assets section, like this:
   # assets:
