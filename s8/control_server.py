@@ -239,7 +239,7 @@ pre{background:#0b0b11;border:1px solid #222;border-radius:10px;padding:10px;fon
 .tag.on{background:#14351f;color:#43d17b}.tag.off{background:#3a1416;color:#e53935}
 </style></head><body><div class="wrap">
 <h1>لوحة تحكم السيرفر</h1>
-<div class="sub">S8 · ترجمة الفيديو والمستندات · <span id="ptime"></span></div>
+<div class="sub">ترجمة الفيديو والمستندات · <span id="ptime"></span></div>
 
 <div class="row">
 <button class="btn btn-start" onclick="act('start')">▶ تشغيل</button>

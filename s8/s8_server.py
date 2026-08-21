@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal stdlib-only API server for the video-translator app (Galaxy S8 / Termux).
+"""Minimal stdlib-only API server for the video-translator app."""
 
 Implements the endpoints the on-device (hybrid) flow needs:
   GET  /health
@@ -729,7 +729,7 @@ def self_logger_error(job_id, e):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "VideoTranslator-S8/1.0"
+    server_version = "VideoTranslator/1.0"
 
     # ---- helpers ----
 
@@ -1244,7 +1244,7 @@ setInterval(refresh, 2000);
 def main():
     ThreadingHTTPServer.allow_reuse_address = True
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    print(f"S8 server listening on 0.0.0.0:{PORT}", flush=True)
+    print(f"Server listening on 0.0.0.0:{PORT}", flush=True)
     server.serve_forever()
 
 

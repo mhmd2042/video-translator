@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# Tunnel control for the S8 translation server (Cloudflare quick tunnel).
+# Tunnel control for the translation server (Cloudflare quick tunnel).
 # Usage: tunnel.sh start|stop|restart
 export PATH=/data/data/com.termux/files/usr/bin:$PATH
 export HOME=/data/data/com.termux/files/home

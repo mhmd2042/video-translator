@@ -3,7 +3,7 @@ import 'dart:io';
 
 import 'package:http/http.dart' as http;
 
-/// Small local HTTP server inside the app. The S8 server forwards translation
+/// Small local HTTP server inside the app. The translation server forwards
 /// requests here; this relay calls Google Translate over the phone's own
 /// network (e.g. mobile LTE), which keeps working when the household's public
 /// IP is rate-limited by translation providers.
@@ -307,7 +307,7 @@ class RelayServer {
             'https://api.mymemory.translated.net/get?q=$q&langpair=$langpair'),
         headers: const {
           'User-Agent':
-              'Mozilla/5.0 (Linux; Android 14; Redmi Note 12) '
+              'Mozilla/5.0 (Linux; Android 14; Mobile) '
                   'AppleWebKit/537.36 (KHTML, like Gecko) '
                   'Chrome/126.0.0.0 Mobile Safari/537.36',
           'Referer': 'https://translate.google.com/',
@@ -366,7 +366,7 @@ class RelayServer {
     }
     _lastGoogleMs = DateTime.now().millisecondsSinceEpoch;
 
-    const ua = 'Mozilla/5.0 (Linux; Android 14; Redmi Note 12) '
+    const ua = 'Mozilla/5.0 (Linux; Android 14; Mobile) '
         'AppleWebKit/537.36 (KHTML, like Gecko) '
         'Chrome/126.0.0.0 Mobile Safari/537.36';
     final base = Uri.parse('https://translate.googleapis.com/translate_a/single');

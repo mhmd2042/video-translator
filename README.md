@@ -17,7 +17,7 @@
 ## إيش تحتاج؟
 
 - جوال أندرويد (التطبيق)
-- سيرفر (S8 يشتغل عليه، أو أي جهاز ثاني على الشبكة)
+- سيرفر (يشتغل على أي جهاز لينوكس أو حتى جوال عبر Termux)
 
 ## تركيب التطبيق
 
@@ -37,7 +37,7 @@ flutter build apk --release
 
 السيرفر مكتوب بـ Python عادي (stdlib فقط + ffmpeg) — ما يحتاج FastAPI ولا حزم معقدة.
 
-### على Galaxy S8 مع Termux:
+### على Termux (جوال أندرويد):
 
 ```bash
 pkg install python ffmpeg tesseract
