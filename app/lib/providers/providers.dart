@@ -6,10 +6,20 @@ import '../models/video_job.dart';
 import '../models/doc_job.dart';
 import '../services/api_service.dart';
 
+/// Ensures [ApiService] is initialized (loads saved URL + health check)
+/// before any other provider uses it.
 final apiServiceProvider = Provider<ApiService>((ref) {
   final svc = ApiService();
+  svc.init();
   ref.onDispose(() => svc.disconnect());
   return svc;
+});
+
+/// Exposes the current [ConnectionStatus] from [ApiService].
+/// UI providers can `watch(connectionProvider)` for reactive status.
+final connectionProvider = Provider<ConnectionStatus>((ref) {
+  final api = ref.watch(apiServiceProvider);
+  return api.connectionStatus;
 });
 
 final languagesProvider = FutureProvider<Map<String, String>>((ref) async {
@@ -116,10 +126,13 @@ class VideoJobsNotifier extends StateNotifier<VideoJobsState> {
   }
 
   Future<void> cancelJob(VideoJob job) async {
-    updateJob(job.id, (j) => j.copyWith(
-      status: 'canceling',
-      stageMessage: 'جارٍ إيقاف المعالجة...',
-    ));
+    updateJob(
+      job.id,
+      (j) => j.copyWith(
+        status: 'canceling',
+        stageMessage: 'جارٍ إيقاف المعالجة...',
+      ),
+    );
     final isLocal = int.tryParse(job.id) != null && job.id.length == 13;
     if (!isLocal) {
       try {
@@ -138,9 +151,9 @@ class VideoJobsNotifier extends StateNotifier<VideoJobsState> {
 
 final videoJobsProvider =
     StateNotifierProvider<VideoJobsNotifier, VideoJobsState>((ref) {
-  final api = ref.watch(apiServiceProvider);
-  return VideoJobsNotifier(api);
-});
+      final api = ref.watch(apiServiceProvider);
+      return VideoJobsNotifier(api);
+    });
 
 class DocJobsState {
   final List<DocJob> jobs;
@@ -187,14 +200,13 @@ class DocJobsNotifier extends StateNotifier<DocJobsState> {
     try {
       await _api.deleteDocJob(id);
     } catch (_) {}
-    state = state.copyWith(
-      jobs: state.jobs.where((j) => j.id != id).toList(),
-    );
+    state = state.copyWith(jobs: state.jobs.where((j) => j.id != id).toList());
   }
 }
 
-final docJobsProvider =
-    StateNotifierProvider<DocJobsNotifier, DocJobsState>((ref) {
+final docJobsProvider = StateNotifierProvider<DocJobsNotifier, DocJobsState>((
+  ref,
+) {
   final api = ref.watch(apiServiceProvider);
   return DocJobsNotifier(api);
 });

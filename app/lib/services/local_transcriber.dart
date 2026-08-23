@@ -22,12 +22,12 @@ class LocalSegment {
   });
 
   Map<String, dynamic> toJson() => {
-        'id': index,
-        'text': text,
-        'start_ms': startMs,
-        'end_ms': endMs,
-        'speaker': speaker,
-      };
+    'id': index,
+    'text': text,
+    'start_ms': startMs,
+    'end_ms': endMs,
+    'speaker': speaker,
+  };
 
   String get srtEntry {
     final prefix = speaker == null ? '' : '[$speaker] ';
@@ -48,23 +48,24 @@ class LocalSegment {
 }
 
 class LocalTranscriber {
-  static const _mediaChannel =
-      MethodChannel('com.videotrans.video_translator/media');
+  static const _mediaChannel = MethodChannel(
+    'com.videotrans.video_translator/media',
+  );
 
   final Whisper _whisper;
 
   LocalTranscriber({WhisperModel model = WhisperModel.base})
-      : _whisper = Whisper(model: model);
+    : _whisper = Whisper(model: model);
 
   /// Extracts mono 16 kHz PCM WAV from a video using the Android MediaCodec.
   static Future<String> extractAudioWav(String videoPath) async {
     final dir = await getApplicationCacheDirectory();
     final wavPath =
         '${dir.path}/audio_${DateTime.now().millisecondsSinceEpoch}.wav';
-    final out = await _mediaChannel.invokeMethod<String>(
-      'extractAudio',
-      {'videoPath': videoPath, 'outPath': wavPath},
-    );
+    final out = await _mediaChannel.invokeMethod<String>('extractAudio', {
+      'videoPath': videoPath,
+      'outPath': wavPath,
+    });
     if (out == null) throw Exception('فشل استخراج الصوت');
     return out;
   }
@@ -94,9 +95,9 @@ class LocalTranscriber {
     // progress_callback while the transcription future runs.
     final progressFile = File('$wavPath.progress');
     var done = false;
-    final future = _whisper.transcribe(
-      transcribeRequest: request,
-    ).whenComplete(() => done = true);
+    final future = _whisper
+        .transcribe(transcribeRequest: request)
+        .whenComplete(() => done = true);
 
     if (onProgress != null) {
       while (!done) {
@@ -133,17 +134,18 @@ class LocalTranscriber {
       final s = raw[i];
       final text = s.text.trim();
       if (text.isEmpty) continue;
-      final speaker =
-          speakerSegs != null && i < speakerSegs.length
-              ? _speakerNumber(speakerSegs[i].speakerId)
-              : null;
-      segments.add(LocalSegment(
-        index: segments.length + 1,
-        startMs: s.fromTs.inMilliseconds,
-        endMs: s.toTs.inMilliseconds,
-        text: text,
-        speaker: speaker,
-      ));
+      final speaker = speakerSegs != null && i < speakerSegs.length
+          ? _speakerNumber(speakerSegs[i].speakerId)
+          : null;
+      segments.add(
+        LocalSegment(
+          index: segments.length + 1,
+          startMs: s.fromTs.inMilliseconds,
+          endMs: s.toTs.inMilliseconds,
+          text: text,
+          speaker: speaker,
+        ),
+      );
     }
     return segments;
   }

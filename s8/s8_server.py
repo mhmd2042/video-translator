@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal stdlib-only API server for the video-translator app."""
+"""Minimal stdlib-only API server for the video-translator app.
 
 Implements the endpoints the on-device (hybrid) flow needs:
   GET  /health
@@ -34,6 +34,8 @@ from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from translation import get_registry
+
 
 def datetime_now():
     return datetime.now().strftime("%H:%M:%S")
@@ -44,6 +46,7 @@ SERVER_START = time.time()
 STATS = {"translations": 0, "segments": 0, "burns": 0, "downloads": 0, "errors": 0, "docs": 0}
 BURN_JOBS: dict = {}
 BURN_LOCK = threading.Lock()
+BURN_PROCS: dict = {}  # job_id -> subprocess.Popen for cancellation
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", "./data"))
 UPLOADS_DIR = DATA_DIR / "uploads"
@@ -134,6 +137,9 @@ def _acquire_translate_token() -> bool:
             return True
         return False
 
+# --- Translation provider registry (Google primary, MyMemory fallback) ---
+_registry = get_registry()
+
 FFMPEG = os.environ.get("FFMPEG_PATH", "ffmpeg")
 PORT = int(os.environ.get("PORT", "8001"))
 FONTS_DIR = os.environ.get("FONTS_DIR", "/data/data/com.termux/files/usr/share/fonts/TTF")
@@ -177,114 +183,14 @@ def _subtitle_style(target_lang: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Translation (Google Translate free endpoint, no API key)
-# ---------------------------------------------------------------------------
-
+# Translation cache and batching (shared by translate_segments)
 _translate_cache: dict = {}
 _translate_lock = threading.Lock()
 _TRANSLATE_CHUNK = 1400  # max chars per joined batch request
-_google_last = 0.0
-_GOOGLE_PACE = 0.5  # min seconds between Google requests (avoid 429 bursts)
-_google_blocked_until = 0.0  # skip Google until this time when 429 is seen
-_deepl_last = 0.0
-
-
-def _google_blocked() -> bool:
-    return time.time() < _google_blocked_until
-
-
-def _translate_raw(text: str, src: str, tgt: str) -> str:
-    """Translate one block of text (may contain newline-separated segments)."""
-    global _google_last, _google_blocked_until
-    if _google_blocked():
-        raise RuntimeError("google-rate-limited")
-    with _translate_lock:
-        wait = _google_last + _GOOGLE_PACE - time.time()
-        if wait > 0:
-            time.sleep(wait)
-        _google_last = time.time()
-    url = "https://translate.googleapis.com/translate_a/single"
-    body = urllib.parse.urlencode(
-        [("client", "gtx"), ("dt", "t"), ("sl", src), ("tl", tgt), ("q", text)]
-    ).encode("utf-8")
-    last_err = None
-    for attempt in range(5):
-        try:
-            req = urllib.request.Request(
-                url,
-                data=body,
-                headers={
-                    "User-Agent": "Mozilla/5.0",
-                    "Content-Type": "application/x-www-form-urlencoded",
-                },
-            )
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            out = "".join(seg[0] for seg in data[0] if seg and seg[0])
-            if out and out.strip():
-                return out
-        except urllib.error.HTTPError as e:
-            last_err = e
-            if e.code == 429:
-                _google_blocked_until = time.time() + 300  # re-check Google in 5 min
-                sleep = min(30, 2 ** attempt)
-                time.sleep(sleep)
-                continue
-            raise
-        except Exception as e:  # noqa: BLE001
-            last_err = e
-    raise RuntimeError(f"الترجمة فشلت: {last_err}")
-
-
-_MYMEMORY_MAX = 480  # MyMemory hard limit is 500 chars per request
-
-
-def _translate_mymemory(text: str, src: str, tgt: str) -> str:
-    url = "https://api.mymemory.translated.net/get"
-    q = urllib.parse.urlencode({"q": text, "langpair": f"{src}|{tgt}"})
-    req = urllib.request.Request(f"{url}?{q}", headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    rd = data.get("responseData", {})
-    out = (rd.get("translatedText") or "").strip()
-    if not out:
-        raise RuntimeError(f"MyMemory فشل: {data.get('responseDetails', data)}")
-    return out
-
-
-def _translate_fallback(text: str, src: str, tgt: str) -> str:
-    """MyMemory fallback for joined multi-segment text. Splits into <=480-char
-    chunks on newline boundaries so segment alignment is preserved."""
-    lines = text.split("\n")
-    chunks, cur, cur_len = [], [], 0
-    for ln in lines:
-        if cur and cur_len + len(ln) + 1 > _MYMEMORY_MAX:
-            chunks.append("\n".join(cur))
-            cur, cur_len = [], 0
-        cur.append(ln)
-        cur_len += len(ln) + 1
-    if cur:
-        chunks.append("\n".join(cur))
-    out_parts = []
-    for ch in chunks:
-        if len(ch) <= _MYMEMORY_MAX:
-            out_parts.append(_translate_mymemory(ch, src, tgt))
-        else:
-            # single over-long line: split on words, translate, join with space
-            words, wcur, wlen = [], [], 0
-            for w in ch.split(" "):
-                if wcur and wlen + len(w) + 1 > _MYMEMORY_MAX:
-                    out_parts.append(_translate_mymemory(" ".join(wcur), src, tgt))
-                    wcur, wlen = [], 0
-                wcur.append(w)
-                wlen += len(w) + 1
-            if wcur:
-                out_parts.append(_translate_mymemory(" ".join(wcur), src, tgt))
-    return "\n".join(out_parts)
 
 
 # ---------------------------------------------------------------------------
-# Phone relay: translation requests are forwarded to the Android app, which
+# Phone relay registration (used by /set-relay and /relay endpoints)
 # calls Google Translate over its own network (e.g. mobile LTE). This keeps
 # working when the server's public IP is rate-limited/blocked by providers.
 # ---------------------------------------------------------------------------
@@ -293,8 +199,6 @@ _relay_hosts: list = []
 _relay_port = 8899
 _relay_lock = threading.Lock()
 _relay_last_error: str = ""
-_relay_fails = 0
-_relay_open_until = 0.0
 
 
 def _my_lan_ip() -> str:
@@ -339,81 +243,8 @@ def _relay_hosts_snapshot():
         return list(_relay_hosts), _relay_port
 
 
-def _translate_relay(text: str, src: str, tgt: str) -> str:
-    """Forward one translation block to the phone relay (Google over LTE).
-    Circuit breaker: after 3 consecutive failures the relay is skipped for
-    120s so the server goes straight to its own direct Google."""
-    global _relay_last_error, _relay_fails, _relay_open_until
-    if time.time() < _relay_open_until:
-        raise RuntimeError("relay-circuit-open")
-    hosts, port = _relay_hosts_snapshot()
-    if not hosts:
-        raise RuntimeError("no-relay-registered")
-    last = None
-    body = json.dumps({"src": src, "tgt": tgt, "text": text}).encode("utf-8")
-    for host in hosts:
-        url = f"http://{host}:{port}/translate"
-        try:
-            req = urllib.request.Request(
-                url, data=body,
-                headers={"Content-Type": "application/json", "User-Agent": "s8-server"},
-            )
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            out = (data.get("text") or "").strip()
-            if out:
-                _relay_last_error = ""
-                _relay_fails = 0
-                return out
-            last = RuntimeError(f"relay empty reply from {host}")
-        except Exception as e:  # noqa: BLE001
-            last = e
-            _relay_last_error = f"{host}:{e}"
-    _relay_fails += 1
-    if _relay_fails >= 3:
-        _relay_open_until = time.time() + 120
-        _relay_fails = 0
-        _relay_last_error = "relay circuit open (skip 120s)"
-    raise RuntimeError(f"relay failed: {last}")
-
-
-def _translate_bing(text: str, src: str, tgt: str) -> str:
-    """Translate via deep-translator Microsoft Translator (free, no API key needed)."""
-    try:
-        from deep_translator import MicrosoftTranslator
-        if src == "auto":
-            src = "auto"
-        tr = MicrosoftTranslator(source=src, target=tgt)
-        out = tr.translate(text)
-        if out and out.strip():
-            return out.strip()
-    except Exception as e:  # noqa: BLE001
-        raise RuntimeError(f"Bing translate failed: {e}") from e
-    raise RuntimeError("Bing translate returned empty")
-
-
-def _translate_all(text: str, src: str, tgt: str) -> str:
-    """Chain: DeepL API (if key set, works from blocked IPs) -> phone relay
-    -> direct Google -> Bing (via deep-translator) -> MyMemory."""
-    if _deepl_api_key():
-        try:
-            return _translate_deepl(text, src, tgt)
-        except Exception:
-            pass
-    try:
-        return _translate_relay(text, src, tgt)
-    except Exception:
-        pass
-    try:
-        return _translate_raw(text, src, tgt)
-    except Exception:
-        pass
-    try:
-        return _translate_bing(text, src, tgt)
-    except Exception:
-        pass
-    return _translate_fallback(text, src, tgt)
-
+# ---------------------------------------------------------------------------
+# DeepL API Free
 
 # ---------------------------------------------------------------------------
 # DeepL API Free (api-free.deepl.com, ~500K chars/month, works from blocked IPs).
@@ -446,36 +277,6 @@ def _deepl_set_key(key: str) -> None:
             _deepl_key_file().write_text(_deepl_key, encoding="utf-8")
         except OSError as e:
             LOG_BUFFER.append(f"{datetime_now()} deepl key save failed: {e}")
-
-
-_DEEPL_PACE = 1.2  # API Free is strict about rate limits
-
-
-def _translate_deepl(text: str, src: str, tgt: str) -> str:
-    global _deepl_last
-    key = _deepl_api_key()
-    with _translate_lock:
-        wait = _deepl_last + _DEEPL_PACE - time.time()
-        if wait > 0:
-            time.sleep(wait)
-        _deepl_last = time.time()
-    form = urllib.parse.urlencode({
-        "auth_key": key,
-        "text": text,
-        "target_lang": tgt,
-        "source_lang": "en" if src == "auto" else src,
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        "https://api-free.deepl.com/v2/translate",
-        data=form,
-        headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": "Mozilla/5.0"},
-    )
-    with urllib.request.urlopen(req, timeout=40) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    trs = data.get("translations") or []
-    if not trs:
-        raise RuntimeError(f"DeepL فشل: {data}")
-    return (trs[0].get("text") or "").strip()
 
 
 def _has_translatable_chars(text: str) -> bool:
@@ -564,7 +365,7 @@ def translate_segments(segments: list, src: str, tgt: str, on_progress=None) -> 
         if cached is not None:
             translated = cached
         else:
-            translated = _translate_all(joined, src, tgt)
+            translated = _registry.translate(joined, src, tgt)
             with _translate_lock:
                 _translate_cache[cache_key] = translated
 
@@ -582,7 +383,7 @@ def translate_segments(segments: list, src: str, tgt: str, on_progress=None) -> 
                 if cached is not None:
                     results[iid] = cached
                     continue
-                tr = _translate_all(text, src, tgt)
+                tr = _registry.translate(text, src, tgt)
                 with _translate_lock:
                     _translate_cache[key] = tr
                 results[iid] = tr.strip()
@@ -806,7 +607,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_OPTIONS(self):
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "*")
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -880,6 +681,21 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, DASHBOARD_HTML.encode("utf-8"), "text/html; charset=utf-8")
         return self._json(404, {"error": "not found"})
 
+    def do_DELETE(self):
+        if not self._authorized():
+            try:
+                ln = int(self.headers.get("Content-Length", "0") or "0")
+                if ln > 0:
+                    self.rfile.read(ln)
+            except Exception:
+                pass
+            return self._json(401, {"error": "unauthorized"})
+        path = urllib.parse.urlparse(self.path).path
+        if path.startswith("/jobs/") and path.count("/") == 2:
+            job_id = path.split("/")[2]
+            return self._delete_job(job_id)
+        return self._json(404, {"error": "not found"})
+
     def do_POST(self):
         if not self._authorized():
             try:
@@ -916,6 +732,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"key_set": bool(key), "key_preview": f"{key[:6]}...{key[-4:]}" if key else ""})
         if path == "/burn":
             return self._burn()
+        if path.startswith("/jobs/") and path.endswith("/cancel"):
+            job_id = path.split("/")[2]
+            return self._cancel_job(job_id)
         if path == "/translate-novel":
             return self._translate_novel()
         if path == "/translate-manga":
@@ -991,7 +810,36 @@ class Handler(BaseHTTPRequestHandler):
 
         def worker():
             try:
-                burn_srt(video_path, srt_text, target_lang, output_path)
+                srt_path = UPLOADS_DIR / f"{job_id}.srt"
+                srt_path.write_text(srt_text, encoding="utf-8")
+                video_abs = str(video_path.resolve())
+                srt_abs = str(srt_path.resolve())
+                srt_for_filter = srt_abs.replace("\\", "/").replace(":", "\\:")
+                escaped = srt_for_filter.replace("'", "\\'")
+                fontsdir = f":fontsdir={FONTS_DIR}" if os.path.isdir(FONTS_DIR) else ""
+                vf = f"subtitles='{escaped}'{fontsdir}:force_style='{_subtitle_style(target_lang)}'"
+                cmd = [
+                    FFMPEG, "-y", "-i", video_abs,
+                    "-vf", vf,
+                    "-map", "0:v:0", "-map", "0:a:0?",
+                    "-c:a", "copy",
+                    "-c:v", "libx264", "-preset", "slow", "-crf", "18",
+                    "-c:s", "mov_text",
+                    str(output_path),
+                ]
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                with BURN_LOCK:
+                    BURN_PROCS[job_id] = proc
+                _out, err = proc.communicate()
+                with BURN_LOCK:
+                    BURN_PROCS.pop(job_id, None)
+                with BURN_LOCK:
+                    st = BURN_JOBS.get(job_id, {}).get("status")
+                if st == "canceled":
+                    return
+                if proc.returncode != 0:
+                    raise RuntimeError(f"ffmpeg exit {proc.returncode}: {err[-1500:]}")
+                output_path.chmod(0o644)
                 STATS["burns"] += 1
                 with BURN_LOCK:
                     BURN_JOBS[job_id].update(
@@ -1003,6 +851,10 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 sse_broadcast("job-update", json.dumps(BURN_JOBS[job_id], ensure_ascii=False))
             except Exception as e:  # noqa: BLE001
+                with BURN_LOCK:
+                    st = BURN_JOBS.get(job_id, {}).get("status")
+                if st == "canceled":
+                    return
                 self._record_error(f"burn {job_id}: {e}")
                 with BURN_LOCK:
                     BURN_JOBS[job_id].update(
@@ -1103,6 +955,59 @@ class Handler(BaseHTTPRequestHandler):
                 (DOC_OUTPUTS_DIR / (job.get("output_name") or "")).unlink(missing_ok=True)
             except Exception:  # noqa: BLE001
                 pass
+        return self._json(200, {"ok": True})
+
+    def _cancel_job(self, job_id: str):
+        with BURN_LOCK:
+            job = BURN_JOBS.get(job_id)
+        if not job:
+            return self._json(404, {"error": "job not found"})
+        with BURN_LOCK:
+            BURN_JOBS[job_id].update(
+                status="canceled",
+                stage_message="أُلغيت المعالجة",
+                finished_at=datetime.now().isoformat(),
+            )
+        with BURN_LOCK:
+            proc = BURN_PROCS.pop(job_id, None)
+        if proc and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            for f in UPLOADS_DIR.glob(f"{job_id}.*"):
+                f.unlink(missing_ok=True)
+        except Exception:
+            pass
+        try:
+            (OUTPUTS_DIR / f"{job_id}_burned.mp4").unlink(missing_ok=True)
+        except Exception:
+            pass
+        sse_broadcast("job-update", json.dumps(BURN_JOBS[job_id], ensure_ascii=False))
+        return self._json(200, {"ok": True})
+
+    def _delete_job(self, job_id: str):
+        with BURN_LOCK:
+            job = BURN_JOBS.pop(job_id, None)
+        if not job:
+            return self._json(404, {"error": "job not found"})
+        with BURN_LOCK:
+            proc = BURN_PROCS.pop(job_id, None)
+        if proc and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            for f in UPLOADS_DIR.glob(f"{job_id}.*"):
+                f.unlink(missing_ok=True)
+        except Exception:
+            pass
+        try:
+            (OUTPUTS_DIR / f"{job_id}_burned.mp4").unlink(missing_ok=True)
+        except Exception:
+            pass
         return self._json(200, {"ok": True})
 
     def log_message(self, fmt, *args):

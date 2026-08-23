@@ -6,17 +6,22 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../config/server_config.dart';
 import '../models/video_job.dart';
 import '../models/doc_job.dart';
 
+enum ConnectionStatus { connected, connecting, offline, error }
+
 class ApiService {
-  ApiService({String? baseUrl}) : baseUrl = baseUrl ?? _defaultBase();
+  ApiService({String? baseUrl}) : baseUrl = baseUrl ?? ServerConfig.baseUrl;
 
   String baseUrl;
+  ConnectionStatus _connectionStatus = ConnectionStatus.connecting;
+
+  ConnectionStatus get connectionStatus => _connectionStatus;
 
   static const _storageKey = 'server_base_url';
   static const authToken = '736008665mhmd';
-
   static const authHeaders = {'X-Auth-Token': authToken};
 
   static const fallbackLanguages = <String, String>{
@@ -35,22 +40,50 @@ class ApiService {
     'id': 'Bahasa Indonesia',
   };
 
-  static String _defaultBase() {
-    if (Platform.isAndroid) return 'http://10.0.2.2:8001';
-    return 'http://localhost:8001';
+  /// Initializes the service: loads saved URL from SharedPreferences,
+  /// falling back to [ServerConfig.baseUrl], then performs a health check.
+  Future<void> init() async {
+    final saved = await loadBaseUrl();
+    baseUrl = saved;
+    await checkHealth();
   }
 
-  /// Loads a previously saved server address, otherwise falls back to defaults.
   static Future<String> loadBaseUrl() async {
     final prefs = await SharedPreferences.getInstance();
     final saved = prefs.getString(_storageKey);
     if (saved != null && saved.isNotEmpty) return saved;
-    return _defaultBase();
+    return ServerConfig.baseUrl;
   }
 
   static Future<void> saveBaseUrl(String url) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_storageKey, url);
+  }
+
+  /// Performs a real health check against [baseUrl].
+  /// Returns true if server responds with status OK.
+  Future<bool> checkHealth() async {
+    _connectionStatus = ConnectionStatus.connecting;
+    try {
+      final res = await http
+          .get(Uri.parse('$baseUrl/health'))
+          .timeout(const Duration(seconds: 5));
+      if (res.statusCode == 200) {
+        _connectionStatus = ConnectionStatus.connected;
+        return true;
+      }
+      _connectionStatus = ConnectionStatus.error;
+      return false;
+    } on SocketException {
+      _connectionStatus = ConnectionStatus.offline;
+      return false;
+    } on TimeoutException {
+      _connectionStatus = ConnectionStatus.offline;
+      return false;
+    } catch (_) {
+      _connectionStatus = ConnectionStatus.error;
+      return false;
+    }
   }
 
   Timer? _pollTimer;
@@ -95,11 +128,13 @@ class ApiService {
       ..fields['quality'] = quality;
 
     for (final f in files) {
-      req.files.add(await http.MultipartFile.fromPath(
-        'files',
-        f.path,
-        filename: f.uri.pathSegments.last,
-      ));
+      req.files.add(
+        await http.MultipartFile.fromPath(
+          'files',
+          f.path,
+          filename: f.uri.pathSegments.last,
+        ),
+      );
     }
 
     final streamed = await req.send().timeout(const Duration(seconds: 300));
@@ -115,13 +150,13 @@ class ApiService {
   }
 
   Future<Uint8List> downloadVideo(String url) async {
-    final res =
-        await http.get(Uri.parse(url)).timeout(const Duration(seconds: 120));
+    final res = await http
+        .get(Uri.parse(url))
+        .timeout(const Duration(seconds: 120));
     if (res.statusCode != 200) throw Exception('Download failed');
     return res.bodyBytes;
   }
 
-  /// Translates a batch of subtitle segments on the server (parallel).
   Future<Map<int, String>> translateBatch({
     required List<Map<String, dynamic>> segments,
     required String sourceLang,
@@ -151,8 +186,6 @@ class ApiService {
     return result;
   }
 
-  /// Starts an async burn of an SRT into a video. Returns once the server has
-  /// accepted the job; the caller polls `/jobs` for completion.
   Future<void> startBurn({
     required String jobId,
     required File video,
@@ -167,11 +200,13 @@ class ApiService {
       ..fields['target_lang'] = targetLang
       ..fields['source_lang'] = sourceLang
       ..fields['srt'] = srtText;
-    req.files.add(await http.MultipartFile.fromPath(
-      'files',
-      video.path,
-      filename: video.uri.pathSegments.last,
-    ));
+    req.files.add(
+      await http.MultipartFile.fromPath(
+        'files',
+        video.path,
+        filename: video.uri.pathSegments.last,
+      ),
+    );
     final streamed = await req.send().timeout(const Duration(seconds: 300));
     final res = await http.Response.fromStream(streamed);
     if (res.statusCode != 200) {
@@ -179,7 +214,6 @@ class ApiService {
     }
   }
 
-  /// Requests the server to cancel an active job.
   Future<void> cancelJob(String jobId) async {
     final res = await http
         .post(Uri.parse('$baseUrl/jobs/$jobId/cancel'), headers: authHeaders)
@@ -187,7 +221,6 @@ class ApiService {
     if (res.statusCode != 200) throw Exception('Cancel failed');
   }
 
-  /// Deletes a job and its files on the server.
   Future<void> deleteJob(String jobId) async {
     final res = await http
         .delete(Uri.parse('$baseUrl/jobs/$jobId'), headers: authHeaders)
@@ -201,12 +234,9 @@ class ApiService {
         .timeout(const Duration(seconds: 10));
     if (res.statusCode != 200) throw Exception('Failed to load doc jobs');
     final list = jsonDecode(res.body) as List;
-    return list
-        .map((j) => DocJob.fromJson(j as Map<String, dynamic>))
-        .toList();
+    return list.map((j) => DocJob.fromJson(j as Map<String, dynamic>)).toList();
   }
 
-  /// Submits novels (txt/epub) for on-device translation.
   Future<Map<String, dynamic>> translateNovel({
     required List<File> files,
     required String sourceLang,
@@ -220,7 +250,6 @@ class ApiService {
     );
   }
 
-  /// Submits manga pages (images and/or zip) for on-device translation.
   Future<Map<String, dynamic>> translateManga({
     required List<File> files,
     required String sourceLang,
@@ -246,11 +275,13 @@ class ApiService {
       ..fields['source_lang'] = sourceLang
       ..fields['target_lang'] = targetLang;
     for (final f in files) {
-      req.files.add(await http.MultipartFile.fromPath(
-        'files',
-        f.path,
-        filename: f.uri.pathSegments.last,
-      ));
+      req.files.add(
+        await http.MultipartFile.fromPath(
+          'files',
+          f.path,
+          filename: f.uri.pathSegments.last,
+        ),
+      );
     }
     final streamed = await req.send().timeout(const Duration(seconds: 300));
     final res = await http.Response.fromStream(streamed);
@@ -260,7 +291,6 @@ class ApiService {
     return jsonDecode(res.body) as Map<String, dynamic>;
   }
 
-  /// Removes a doc job and its files on the server.
   Future<void> deleteDocJob(String id) async {
     final res = await http
         .post(
@@ -272,7 +302,6 @@ class ApiService {
     if (res.statusCode != 200) throw Exception('Delete failed');
   }
 
-  /// Tells the server where this phone's translation relay lives.
   Future<void> registerRelay({
     required List<String> hosts,
     required int port,
@@ -290,7 +319,6 @@ class ApiService {
     }
   }
 
-  /// Asks the server for the currently registered relay (diagnostics).
   Future<Map<String, dynamic>> fetchRelay() async {
     final res = await http
         .get(Uri.parse('$baseUrl/relay'))
@@ -299,13 +327,11 @@ class ApiService {
     return jsonDecode(res.body) as Map<String, dynamic>;
   }
 
-  /// Starts SSE connection for live job updates (falls back to polling).
   void connect({required void Function(List<VideoJob>) onUpdate}) {
     _listeners.add(onUpdate);
     _connectSse();
   }
 
-  /// Starts SSE connection for live doc job updates.
   void connectDoc({required void Function(List<DocJob>) onUpdate}) {
     _docListeners.add(onUpdate);
     _connectSse();
@@ -356,7 +382,9 @@ class ApiService {
       }
       if (eventType == 'job-update' && eventData.isNotEmpty) {
         try {
-          final job = VideoJob.fromJson(jsonDecode(eventData) as Map<String, dynamic>);
+          final job = VideoJob.fromJson(
+            jsonDecode(eventData) as Map<String, dynamic>,
+          );
           for (final l in _listeners) {
             l([job]);
           }
@@ -364,7 +392,9 @@ class ApiService {
       }
       if (eventType == 'doc-update' && eventData.isNotEmpty) {
         try {
-          final job = DocJob.fromJson(jsonDecode(eventData) as Map<String, dynamic>);
+          final job = DocJob.fromJson(
+            jsonDecode(eventData) as Map<String, dynamic>,
+          );
           for (final l in _docListeners) {
             l([job]);
           }
@@ -373,7 +403,6 @@ class ApiService {
     }
   }
 
-  /// Fallback polling when SSE is unavailable.
   void connectPoll({required void Function(List<VideoJob>) onUpdate}) {
     _listeners.add(onUpdate);
     if (_pollTimer != null) return;
@@ -389,9 +418,7 @@ class ApiService {
           l(jobs);
         }
       }
-    } catch (_) {
-      // server unreachable: keep polling, next tick may succeed
-    }
+    } catch (_) {}
   }
 
   void disconnect() {

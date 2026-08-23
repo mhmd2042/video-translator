@@ -187,13 +187,13 @@ class RelayServer {
           {
             'kind': 'default',
             'sentences': [
-              {'text': text, 'id': 0, 'prefix': ''}
+              {'text': text, 'id': 0, 'prefix': ''},
             ],
             'raw_en_context_before': [],
             'raw_en_context_after': [],
             'preferred_num_beams': 1,
             'quality': 'fast',
-          }
+          },
         ],
         'lang': {
           'user_preferred_langs': ['EN-US'],
@@ -210,17 +210,21 @@ class RelayServer {
       },
       'id': 1,
     };
-    final res = await http.post(
-      Uri.parse('https://www2.deepl.com/jsonrpc'),
-      headers: {
-        'Content-Type': 'application/json',
-        'User-Agent': 'DeepL/17.1.2 Mozilla/5.0',
-        'Origin': 'https://www.deepl.com',
-        'Referer': 'https://www.deepl.com/',
-      },
-      body: jsonEncode(body),
-    ).timeout(const Duration(seconds: 8));
-    final sn = res.body.replaceAll('\n', ' ').substring(0, res.body.length > 100 ? 100 : res.body.length);
+    final res = await http
+        .post(
+          Uri.parse('https://www2.deepl.com/jsonrpc'),
+          headers: {
+            'Content-Type': 'application/json',
+            'User-Agent': 'DeepL/17.1.2 Mozilla/5.0',
+            'Origin': 'https://www.deepl.com',
+            'Referer': 'https://www.deepl.com/',
+          },
+          body: jsonEncode(body),
+        )
+        .timeout(const Duration(seconds: 8));
+    final sn = res.body
+        .replaceAll('\n', ' ')
+        .substring(0, res.body.length > 100 ? 100 : res.body.length);
     _log('deepl ${res.statusCode} $sn');
     if (res.statusCode != 200) {
       throw HttpException('deepl HTTP ${res.statusCode}');
@@ -231,9 +235,9 @@ class RelayServer {
     }
     final trs = (data['result'] as Map)['translations'] as List;
     final out = ((trs[0] as Map)['beams'] as List)
-            .map((b) => ((b as Map)['postprocessed_sentence'] ?? '').toString())
-            .join()
-            .trim();
+        .map((b) => ((b as Map)['postprocessed_sentence'] ?? '').toString())
+        .join()
+        .trim();
     if (out.isEmpty) throw const HttpException('deepl empty');
     _log('deepl OK $out');
     return out;
@@ -244,18 +248,25 @@ class RelayServer {
 
   Future<String> _bingTranslate(String text, String src, String tgt) async {
     final now = DateTime.now();
-    if (_bingToken == null || now.difference(_bingTokenAt) > const Duration(minutes: 9)) {
-      var tres = await http.post(
-        Uri.parse('https://edge.microsoft.com/translate/auth'),
-        headers: const {'User-Agent': 'Mozilla/5.0'},
-      ).timeout(const Duration(seconds: 8));
+    if (_bingToken == null ||
+        now.difference(_bingTokenAt) > const Duration(minutes: 9)) {
+      var tres = await http
+          .post(
+            Uri.parse('https://edge.microsoft.com/translate/auth'),
+            headers: const {'User-Agent': 'Mozilla/5.0'},
+          )
+          .timeout(const Duration(seconds: 8));
       if (tres.statusCode != 200) {
-        tres = await http.get(
-          Uri.parse('https://edge.microsoft.com/translate/auth'),
-          headers: const {'User-Agent': 'Mozilla/5.0'},
-        ).timeout(const Duration(seconds: 8));
+        tres = await http
+            .get(
+              Uri.parse('https://edge.microsoft.com/translate/auth'),
+              headers: const {'User-Agent': 'Mozilla/5.0'},
+            )
+            .timeout(const Duration(seconds: 8));
       }
-      final tsn = tres.body.replaceAll('\n', ' ').substring(0, tres.body.length > 100 ? 100 : tres.body.length);
+      final tsn = tres.body
+          .replaceAll('\n', ' ')
+          .substring(0, tres.body.length > 100 ? 100 : tres.body.length);
       _log('bing auth POST/GET ${tres.statusCode} body=$tsn');
       if (tres.statusCode != 200) {
         throw HttpException('bing auth HTTP ${tres.statusCode}');
@@ -263,21 +274,26 @@ class RelayServer {
       _bingToken = tres.body.trim();
       _bingTokenAt = now;
     }
-    final res = await http.post(
-      Uri.parse(
-          'https://api-edge.cognitive.microsofttranslator.com/translate?api-version=3.0&to=$tgt'),
-      headers: {
-        'Authorization': 'Bearer $_bingToken',
-        'Ocp-Apim-Subscription-Key': '$_bingToken',
-        'Content-Type': 'application/json',
-        'Accept': 'application/json',
-        'User-Agent': 'Mozilla/5.0',
-      },
-      body: jsonEncode([
-        {'Text': text}
-      ]),
-    ).timeout(const Duration(seconds: 8));
-    final sn = res.body.replaceAll('\n', ' ').substring(0, res.body.length > 100 ? 100 : res.body.length);
+    final res = await http
+        .post(
+          Uri.parse(
+            'https://api-edge.cognitive.microsofttranslator.com/translate?api-version=3.0&to=$tgt',
+          ),
+          headers: {
+            'Authorization': 'Bearer $_bingToken',
+            'Ocp-Apim-Subscription-Key': '$_bingToken',
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+            'User-Agent': 'Mozilla/5.0',
+          },
+          body: jsonEncode([
+            {'Text': text},
+          ]),
+        )
+        .timeout(const Duration(seconds: 8));
+    final sn = res.body
+        .replaceAll('\n', ' ')
+        .substring(0, res.body.length > 100 ? 100 : res.body.length);
     _log('bing translate ${res.statusCode} body=$sn');
     if (res.statusCode == 429) {
       await Future<void>.delayed(const Duration(seconds: 5));
@@ -302,19 +318,24 @@ class RelayServer {
     final out = <String>[];
     for (var i = 0; i < chunks.length; i++) {
       final q = Uri.encodeQueryComponent(chunks[i]);
-      final res = await http.get(
-        Uri.parse(
-            'https://api.mymemory.translated.net/get?q=$q&langpair=$langpair'),
-        headers: const {
-          'User-Agent':
-              'Mozilla/5.0 (Linux; Android 14; Mobile) '
+      final res = await http
+          .get(
+            Uri.parse(
+              'https://api.mymemory.translated.net/get?q=$q&langpair=$langpair',
+            ),
+            headers: const {
+              'User-Agent':
+                  'Mozilla/5.0 (Linux; Android 14; Mobile) '
                   'AppleWebKit/537.36 (KHTML, like Gecko) '
                   'Chrome/126.0.0.0 Mobile Safari/537.36',
-          'Referer': 'https://translate.google.com/',
-        },
-      ).timeout(const Duration(seconds: 8));
+              'Referer': 'https://translate.google.com/',
+            },
+          )
+          .timeout(const Duration(seconds: 8));
       if (res.statusCode != 200) {
-        _log('mymemory ${res.statusCode} ${res.body.substring(0, res.body.length > 120 ? 120 : res.body.length)}');
+        _log(
+          'mymemory ${res.statusCode} ${res.body.substring(0, res.body.length > 120 ? 120 : res.body.length)}',
+        );
         throw HttpException('mymemory HTTP ${res.statusCode}');
       }
       final data = jsonDecode(res.body) as Map<String, dynamic>;
@@ -366,13 +387,22 @@ class RelayServer {
     }
     _lastGoogleMs = DateTime.now().millisecondsSinceEpoch;
 
-    const ua = 'Mozilla/5.0 (Linux; Android 14; Mobile) '
+    const ua =
+        'Mozilla/5.0 (Linux; Android 14; Mobile) '
         'AppleWebKit/537.36 (KHTML, like Gecko) '
         'Chrome/126.0.0.0 Mobile Safari/537.36';
-    final base = Uri.parse('https://translate.googleapis.com/translate_a/single');
-    final postUrl = base.replace(queryParameters: {
-      'client': 'gtx', 'dt': 't', 'sl': src, 'tl': tgt, 'q': text,
-    });
+    final base = Uri.parse(
+      'https://translate.googleapis.com/translate_a/single',
+    );
+    final postUrl = base.replace(
+      queryParameters: {
+        'client': 'gtx',
+        'dt': 't',
+        'sl': src,
+        'tl': tgt,
+        'q': text,
+      },
+    );
 
     var lastErr = 'unknown error';
     for (var attempt = 0; attempt < 3; attempt++) {
@@ -380,30 +410,44 @@ class RelayServer {
         for (final useGet in [true, false]) {
           http.Response res;
           if (useGet) {
-            res = await http.get(postUrl, headers: {
-              'User-Agent': ua,
-              'Referer': 'https://translate.google.com/',
-              'Accept-Language': 'en-US,en;q=0.9',
-            }).timeout(const Duration(seconds: 8));
+            res = await http
+                .get(
+                  postUrl,
+                  headers: {
+                    'User-Agent': ua,
+                    'Referer': 'https://translate.google.com/',
+                    'Accept-Language': 'en-US,en;q=0.9',
+                  },
+                )
+                .timeout(const Duration(seconds: 8));
           } else {
-            res = await http.post(base, headers: {
-              'Content-Type': 'application/x-www-form-urlencoded',
-              'User-Agent': ua,
-              'Referer': 'https://translate.google.com/',
-              'Accept-Language': 'en-US,en;q=0.9',
-            }, body: 'client=gtx&dt=t&sl=$src&tl=$tgt&q=${Uri.encodeQueryComponent(text)}')
+            res = await http
+                .post(
+                  base,
+                  headers: {
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                    'User-Agent': ua,
+                    'Referer': 'https://translate.google.com/',
+                    'Accept-Language': 'en-US,en;q=0.9',
+                  },
+                  body:
+                      'client=gtx&dt=t&sl=$src&tl=$tgt&q=${Uri.encodeQueryComponent(text)}',
+                )
                 .timeout(const Duration(seconds: 8));
           }
           final loc = res.headers['location'] ?? '';
-          final snippet = res.body.replaceAll('\n', ' ').substring(0, res.body.length > 120 ? 120 : res.body.length);
-          _log('google ${useGet ? 'GET' : 'POST'} ${res.statusCode} loc=${loc.isNotEmpty ? loc.substring(0, loc.length > 80 ? 80 : loc.length) : ''} body=$snippet');
+          final snippet = res.body
+              .replaceAll('\n', ' ')
+              .substring(0, res.body.length > 120 ? 120 : res.body.length);
+          _log(
+            'google ${useGet ? 'GET' : 'POST'} ${res.statusCode} loc=${loc.isNotEmpty ? loc.substring(0, loc.length > 80 ? 80 : loc.length) : ''} body=$snippet',
+          );
           if (res.statusCode == 429) {
             _googleBlocked = true;
             _blockedUntil = DateTime.now().add(const Duration(minutes: 5));
             lastErr = 'HTTP 429';
             // exponential backoff per attempt (1s, 2s, 4s) then provider cool-down
-            await Future<void>.delayed(
-                Duration(seconds: 1 << attempt));
+            await Future<void>.delayed(Duration(seconds: 1 << attempt));
             continue;
           }
           if (res.statusCode != 200) {

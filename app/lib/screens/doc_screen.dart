@@ -11,6 +11,8 @@ import 'package:path_provider/path_provider.dart';
 import '../models/doc_job.dart';
 import '../services/api_service.dart';
 import '../theme.dart';
+import '../widgets/doc_job_card.dart';
+import '../widgets/empty_state.dart';
 import '../widgets/language_picker.dart';
 
 class DocScreen extends StatefulWidget {
@@ -22,10 +24,24 @@ class DocScreen extends StatefulWidget {
 
 class _DocScreenState extends State<DocScreen> {
   final ApiService _api = ApiService();
-  static const _ocrLangs = {'en', 'ja', 'ko', 'zh', 'fr', 'de', 'es', 'pt', 'it', 'ru', 'ar', 'hi', 'tr'};
+  static const _ocrLangs = {
+    'en',
+    'ja',
+    'ko',
+    'zh',
+    'fr',
+    'de',
+    'es',
+    'pt',
+    'it',
+    'ru',
+    'ar',
+    'hi',
+    'tr',
+  };
 
   Map<String, String> _languages = {};
-  String _mode = 'novel'; // novel | manga
+  String _mode = 'novel';
   String _sourceLang = 'auto';
   String _targetLang = 'ar';
   List<DocJob> _jobs = [];
@@ -40,7 +56,7 @@ class _DocScreenState extends State<DocScreen> {
   }
 
   Future<void> _init() async {
-    _api.baseUrl = await ApiService.loadBaseUrl();
+    await _api.init();
     await _loadLanguages();
     await _refresh();
     _pollTimer = Timer.periodic(const Duration(seconds: 2), (_) => _refresh());
@@ -83,7 +99,10 @@ class _DocScreenState extends State<DocScreen> {
       );
       if (result == null || result.files.isEmpty) return;
       await _submit(
-        files: result.files.map((f) => File(f.path!)).where((f) => f.existsSync()).toList(),
+        files: result.files
+            .map((f) => File(f.path!))
+            .where((f) => f.existsSync())
+            .toList(),
         method: _api.translateNovel,
       );
     } else {
@@ -94,7 +113,10 @@ class _DocScreenState extends State<DocScreen> {
       );
       if (result == null || result.files.isEmpty) return;
       await _submit(
-        files: result.files.map((f) => File(f.path!)).where((f) => f.existsSync()).toList(),
+        files: result.files
+            .map((f) => File(f.path!))
+            .where((f) => f.existsSync())
+            .toList(),
         method: _api.translateManga,
       );
     }
@@ -106,26 +128,32 @@ class _DocScreenState extends State<DocScreen> {
       required List<File> files,
       required String sourceLang,
       required String targetLang,
-    }) method,
+    })
+    method,
   }) async {
     if (files.isEmpty) return;
     setState(() => _submitting = true);
     try {
-      await method(files: files, sourceLang: _sourceLang, targetLang: _targetLang);
+      await method(
+        files: files,
+        sourceLang: _sourceLang,
+        targetLang: _targetLang,
+      );
       await _refresh();
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('تعذر الإرسال: $e')),
-        );
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('تعذر الإرسال: $e')));
       }
     } finally {
       if (mounted) setState(() => _submitting = false);
     }
   }
 
-  static const _mediaChannel =
-      MethodChannel('com.videotrans.video_translator/media');
+  static const _mediaChannel = MethodChannel(
+    'com.videotrans.video_translator/media',
+  );
 
   Future<void> _download(DocJob job) async {
     final outUrl = job.outputUrl;
@@ -153,8 +181,8 @@ class _DocScreenState extends State<DocScreen> {
     final mime = ext == '.epub'
         ? 'application/epub+zip'
         : ext == '.zip'
-            ? 'application/zip'
-            : 'text/plain';
+        ? 'application/zip'
+        : 'text/plain';
 
     final dir = await getApplicationDocumentsDirectory();
     final temp = File('${dir.path}/$name');
@@ -163,10 +191,13 @@ class _DocScreenState extends State<DocScreen> {
     String savedPath;
     String? savedTo;
     try {
-      savedPath = await _mediaChannel.invokeMethod<String>(
-        'saveFile',
-        {'path': temp.path, 'displayName': name, 'mime': mime},
-      ) ?? temp.path;
+      savedPath =
+          await _mediaChannel.invokeMethod<String>('saveFile', {
+            'path': temp.path,
+            'displayName': name,
+            'mime': mime,
+          }) ??
+          temp.path;
       if (savedPath != temp.path) savedTo = savedPath;
     } on PlatformException {
       savedPath = temp.path;
@@ -175,7 +206,11 @@ class _DocScreenState extends State<DocScreen> {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(savedTo != null ? 'تم الحفظ في: $savedTo' : 'تم الحفظ في: ${temp.path}'),
+        content: Text(
+          savedTo != null
+              ? 'تم الحفظ في: $savedTo'
+              : 'تم الحفظ في: ${temp.path}',
+        ),
         duration: const Duration(seconds: 4),
       ),
     );
@@ -203,40 +238,28 @@ class _DocScreenState extends State<DocScreen> {
           onPressed: () => Navigator.pop(context),
           color: AppColors.textPrimary,
         ),
-        title: const Text(
-          'الروايات والمانجا',
-          style: TextStyle(fontWeight: FontWeight.w800, color: AppColors.textPrimary),
-        ),
+        title: Text('الروايات والمانجا', style: AppTextStyles.title),
       ),
-      body: Container(
-        decoration: const BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: [Color(0xFF2A070C), AppColors.bg, AppColors.bg],
-          ),
-        ),
-        child: SafeArea(
-          child: RefreshIndicator(
-            color: AppColors.primary,
-            onRefresh: () async {
-              try {
-                final jobs = await _api.fetchDocJobs();
-                if (mounted) setState(() => _jobs = jobs);
-              } catch (_) {}
-            },
-            child: ListView(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 140),
-              children: [
-                _buildModeSelector(),
-                const SizedBox(height: 16),
-                _buildSettingsCard(),
-                const SizedBox(height: 20),
-                _buildSectionTitle(),
-                const SizedBox(height: 8),
-                ..._buildJobs(),
-              ],
-            ),
+      body: SafeArea(
+        child: RefreshIndicator(
+          color: AppColors.primary,
+          onRefresh: () async {
+            try {
+              final jobs = await _api.fetchDocJobs();
+              if (mounted) setState(() => _jobs = jobs);
+            } catch (_) {}
+          },
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 140),
+            children: [
+              _buildModeSelector(),
+              const SizedBox(height: AppSpacing.s3),
+              _buildSettingsCard(),
+              const SizedBox(height: AppSpacing.s3),
+              _buildSectionTitle(),
+              const SizedBox(height: AppSpacing.s2),
+              ..._buildJobs(),
+            ],
           ),
         ),
       ),
@@ -246,24 +269,16 @@ class _DocScreenState extends State<DocScreen> {
 
   Widget _buildModeSelector() {
     return Container(
-      padding: const EdgeInsets.all(6),
+      padding: const EdgeInsets.all(4),
       decoration: BoxDecoration(
         color: AppColors.surface,
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: AppColors.primary.withValues(alpha: 0.2)),
+        borderRadius: AppRadius.rMd,
+        border: Border.all(color: AppColors.border),
       ),
       child: SegmentedButton<String>(
         segments: const [
-          ButtonSegment(
-            value: 'novel',
-            label: Text('رواية (txt/epub)'),
-            icon: Icon(Icons.menu_book),
-          ),
-          ButtonSegment(
-            value: 'manga',
-            label: Text('مانجا / مانهاوا (صور)'),
-            icon: Icon(Icons.image),
-          ),
+          ButtonSegment(value: 'novel', label: Text('رواية')),
+          ButtonSegment(value: 'manga', label: Text('مانجا')),
         ],
         selected: {_mode},
         onSelectionChanged: (s) => setState(() {
@@ -274,7 +289,7 @@ class _DocScreenState extends State<DocScreen> {
         style: ButtonStyle(
           foregroundColor: WidgetStatePropertyAll(AppColors.textPrimary),
           backgroundColor: WidgetStatePropertyAll(AppColors.surface),
-          side: WidgetStatePropertyAll(const BorderSide(color: AppColors.primary, width: 1)),
+          side: WidgetStatePropertyAll(BorderSide(color: AppColors.border)),
         ),
       ),
     );
@@ -282,11 +297,11 @@ class _DocScreenState extends State<DocScreen> {
 
   Widget _buildSettingsCard() {
     return Container(
-      padding: const EdgeInsets.all(20),
+      padding: const EdgeInsets.all(AppSpacing.s3),
       decoration: BoxDecoration(
         color: AppColors.surface,
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: AppColors.primary.withValues(alpha: 0.2)),
+        borderRadius: AppRadius.rMd,
+        border: Border.all(color: AppColors.border),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -303,8 +318,12 @@ class _DocScreenState extends State<DocScreen> {
                 ),
               ),
               const Padding(
-                padding: EdgeInsets.symmetric(horizontal: 12),
-                child: Icon(Icons.arrow_forward, color: AppColors.primary),
+                padding: EdgeInsets.symmetric(horizontal: 6),
+                child: Icon(
+                  Icons.arrow_forward,
+                  color: AppColors.textSecondary,
+                  size: 16,
+                ),
               ),
               Expanded(
                 child: LanguagePicker(
@@ -316,12 +335,15 @@ class _DocScreenState extends State<DocScreen> {
               ),
             ],
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: AppSpacing.s2),
           Text(
             _mode == 'novel'
-                ? 'تُترجم الرواية كاملة مع الحفاظ على تنسيقها الأصلي (فقرات وأسطر فارغة).'
-                : 'تُستخرج الكلمات من الصور (OCR) وتُترجم وتُكتب مكانها مع الحفاظ على التصميم؛ المانجا اليابانية والكورية والصينية مدعومة.',
-            style: const TextStyle(color: AppColors.textSecondary, fontSize: 12, height: 1.5),
+                ? 'تُترجم الرواية كاملة مع الحفاظ على تنسيقها الأصلي.'
+                : 'تُستخرج الكلمات من الصور (OCR) وتُترجم؛ مدعومة: يابانية، كورية، صينية.',
+            style: AppTextStyles.bodySmall.copyWith(
+              color: AppColors.textSecondary,
+              height: 1.4,
+            ),
           ),
         ],
       ),
@@ -331,19 +353,23 @@ class _DocScreenState extends State<DocScreen> {
   Widget _buildSectionTitle() {
     return Row(
       children: [
-        const Text(
-          'المهام',
-          style: TextStyle(
-            fontSize: 18,
-            fontWeight: FontWeight.w900,
-            color: AppColors.textPrimary,
+        Text('المهام', style: AppTextStyles.subtitle),
+        if (_jobs.isNotEmpty) ...[
+          const SizedBox(width: 6),
+          Text(
+            '${_jobs.length}',
+            style: AppTextStyles.caption.copyWith(
+              color: AppColors.textSecondary,
+            ),
           ),
-        ),
+        ],
         const Spacer(),
         if (_jobs.isNotEmpty)
           Text(
-            '${_jobs.length} ${_mode == 'novel' ? 'كتاب' : 'مجموعة'}',
-            style: const TextStyle(color: AppColors.textSecondary),
+            _mode == 'novel' ? 'كتاب' : 'مجموعة',
+            style: AppTextStyles.caption.copyWith(
+              color: AppColors.textSecondary,
+            ),
           ),
       ],
     );
@@ -354,7 +380,9 @@ class _DocScreenState extends State<DocScreen> {
       return const [
         Padding(
           padding: EdgeInsets.all(40),
-          child: Center(child: CircularProgressIndicator()),
+          child: Center(
+            child: CircularProgressIndicator(color: AppColors.primary),
+          ),
         ),
       ];
     }
@@ -362,22 +390,13 @@ class _DocScreenState extends State<DocScreen> {
       return [
         Padding(
           padding: const EdgeInsets.all(40),
-          child: Column(
-            children: [
-              Icon(
-                _mode == 'novel' ? Icons.menu_book_outlined : Icons.image_outlined,
-                size: 72,
-                color: AppColors.textSecondary,
-              ),
-              const SizedBox(height: 14),
-              Text(
-                _mode == 'novel'
-                    ? 'لا توجد روايات بعد\nاختر ملف txt أو epub لبدء الترجمة'
-                    : 'لا توجد صفحات مانجا بعد\nاختر صوراً أو ملف zip لبدء الترجمة',
-                textAlign: TextAlign.center,
-                style: const TextStyle(color: AppColors.textSecondary, height: 1.6),
-              ),
-            ],
+          child: EmptyState(
+            icon: _mode == 'novel'
+                ? Icons.menu_book_outlined
+                : Icons.image_outlined,
+            message: _mode == 'novel'
+                ? 'لا توجد روايات بعد\nاختر ملف txt أو epub لبدء الترجمة'
+                : 'لا توجد صفحات مانجا بعد\nاختر صوراً أو ملف zip لبدء الترجمة',
           ),
         ),
       ];
@@ -385,7 +404,7 @@ class _DocScreenState extends State<DocScreen> {
     return [
       for (final job in _jobs)
         Padding(
-          padding: const EdgeInsets.only(bottom: 12),
+          padding: const EdgeInsets.only(bottom: AppSpacing.s2),
           child: Dismissible(
             key: ValueKey(job.id),
             direction: DismissDirection.endToStart,
@@ -394,26 +413,46 @@ class _DocScreenState extends State<DocScreen> {
               padding: const EdgeInsets.only(left: 20),
               decoration: BoxDecoration(
                 color: AppColors.danger,
-                borderRadius: BorderRadius.circular(16),
+                borderRadius: AppRadius.rMd,
               ),
-              child: const Icon(Icons.delete_outline, color: Colors.white, size: 28),
+              child: const Icon(
+                Icons.delete_outline,
+                color: Colors.white,
+                size: 28,
+              ),
             ),
             confirmDismiss: (_) async {
               return await showDialog<bool>(
-                context: context,
-                builder: (ctx) => AlertDialog(
-                  backgroundColor: AppColors.surface,
-                  title: const Text('حذف المهمة', textDirection: TextDirection.rtl),
-                  content: const Text('هل تريد حذف هذه المهمة نهائياً؟', textDirection: TextDirection.rtl),
-                  actions: [
-                    TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
-                    TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('حذف', style: TextStyle(color: AppColors.danger))),
-                  ],
-                ),
-              ) ?? false;
+                    context: context,
+                    builder: (ctx) => AlertDialog(
+                      backgroundColor: AppColors.surface,
+                      title: const Text(
+                        'حذف المهمة',
+                        textDirection: TextDirection.rtl,
+                      ),
+                      content: const Text(
+                        'هل تريد حذف هذه المهمة نهائياً؟',
+                        textDirection: TextDirection.rtl,
+                      ),
+                      actions: [
+                        TextButton(
+                          onPressed: () => Navigator.pop(ctx, false),
+                          child: const Text('إلغاء'),
+                        ),
+                        TextButton(
+                          onPressed: () => Navigator.pop(ctx, true),
+                          child: const Text(
+                            'حذف',
+                            style: TextStyle(color: AppColors.danger),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ) ??
+                  false;
             },
             onDismissed: (_) => _delete(job),
-            child: _DocJobCard(
+            child: DocJobCard(
               job: job,
               languages: _languages,
               onDownload: _download,
@@ -427,220 +466,39 @@ class _DocScreenState extends State<DocScreen> {
   Widget _buildSubmitBar() {
     return SafeArea(
       child: Padding(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
         child: ElevatedButton.icon(
           onPressed: _submitting ? null : _pickAndSubmit,
           style: ElevatedButton.styleFrom(
             backgroundColor: AppColors.primary,
-            minimumSize: const Size.fromHeight(56),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+            minimumSize: const Size.fromHeight(48),
+            shape: RoundedRectangleBorder(borderRadius: AppRadius.rMd),
           ),
           icon: _submitting
               ? const SizedBox(
-                  width: 20,
-                  height: 20,
-                  child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: Colors.white,
+                  ),
                 )
-              : Icon(_mode == 'novel' ? Icons.upload_file : Icons.add_photo_alternate_outlined),
+              : Icon(
+                  _mode == 'novel'
+                      ? Icons.upload_file
+                      : Icons.add_photo_alternate_outlined,
+                  size: 20,
+                ),
           label: Text(
             _submitting
                 ? 'جارٍ الإرسال...'
-                : (_mode == 'novel' ? 'إضافة رواية (txt أو epub)' : 'إضافة صور مانجا / ملف zip'),
-            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+                : (_mode == 'novel'
+                      ? 'إضافة رواية (txt أو epub)'
+                      : 'إضافة صور مانجا / ملف zip'),
+            style: AppTextStyles.subtitle,
           ),
         ),
       ),
     );
-  }
-}
-
-class _DocJobCard extends StatelessWidget {
-  const _DocJobCard({
-    required this.job,
-    required this.languages,
-    required this.onDownload,
-    required this.onDelete,
-  });
-
-  final DocJob job;
-  final Map<String, String> languages;
-  final Future<void> Function(DocJob) onDownload;
-  final Future<void> Function(DocJob) onDelete;
-
-  @override
-  Widget build(BuildContext context) {
-    final isManga = job.type == 'manga';
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: AppColors.surface,
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: AppColors.primary.withValues(alpha: 0.15)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              _icon(),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      job.filename,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: AppColors.textPrimary,
-                        fontWeight: FontWeight.w700,
-                        fontSize: 15,
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      _langLabel(),
-                      style: const TextStyle(color: AppColors.textSecondary, fontSize: 12),
-                    ),
-                  ],
-                ),
-              ),
-              _badge(),
-            ],
-          ),
-          const SizedBox(height: 12),
-          if (job.isActive) ...[
-            ClipRRect(
-              borderRadius: BorderRadius.circular(8),
-              child: LinearProgressIndicator(
-                value: job.progress > 0 ? job.progress / 100 : null,
-                minHeight: 8,
-                backgroundColor: AppColors.surfaceLight,
-                color: AppColors.primary,
-              ),
-            ),
-            const SizedBox(height: 8),
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    job.stageMessage,
-                    style: const TextStyle(color: AppColors.textSecondary, fontSize: 12),
-                  ),
-                ),
-                Text(
-                  '${job.progress}%',
-                  style: const TextStyle(
-                    color: AppColors.primary,
-                    fontWeight: FontWeight.w800,
-                    fontSize: 13,
-                  ),
-                ),
-              ],
-            ),
-          ] else if (job.isFailed)
-            Text(
-              job.error ?? 'حدث خطأ أثناء الترجمة',
-              maxLines: 3,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(color: AppColors.danger, fontSize: 12),
-            )
-          else if (job.isDone)
-            SizedBox(
-              width: double.infinity,
-              child: ElevatedButton.icon(
-                onPressed: () => onDownload(job),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: AppColors.success,
-                  foregroundColor: Colors.black87,
-                  padding: const EdgeInsets.symmetric(vertical: 12),
-                ),
-                icon: const Icon(Icons.download_for_offline),
-                label: Text(
-                  isManga ? 'تحميل الصور المترجمة (zip)' : 'تحميل الرواية المترجمة',
-                ),
-              ),
-            ),
-          if (!job.isActive)
-            SizedBox(
-              width: double.infinity,
-              child: OutlinedButton.icon(
-                onPressed: () => onDelete(job),
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: AppColors.danger,
-                  side: const BorderSide(color: AppColors.danger),
-                  padding: const EdgeInsets.symmetric(vertical: 10),
-                ),
-                icon: const Icon(Icons.delete_outline, size: 18),
-                label: const Text('حذف'),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-
-  Widget _icon() {
-    final isManga = job.type == 'manga';
-    final Color color;
-    if (job.isFailed) {
-      color = AppColors.danger;
-    } else if (job.isDone) {
-      color = AppColors.success;
-    } else if (job.isActive) {
-      color = AppColors.warning;
-    } else {
-      color = AppColors.primary;
-    }
-    return Container(
-      width: 42,
-      height: 42,
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.15),
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: Icon(
-        job.isFailed
-            ? Icons.error_outline
-            : isManga
-                ? Icons.image
-                : Icons.menu_book,
-        color: color,
-        size: 22,
-      ),
-    );
-  }
-
-  Widget _badge() {
-    final (label, color) = switch (job.status) {
-      'done' => ('مكتمل', AppColors.success),
-      'failed' => ('فشل', AppColors.danger),
-      'working' => ('معالجة', AppColors.warning),
-      'queued' => ('انتظار', AppColors.textSecondary),
-      _ => ('انتظار', AppColors.textSecondary),
-    };
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.12),
-        borderRadius: BorderRadius.circular(20),
-      ),
-      child: Text(
-        label,
-        style: TextStyle(color: color, fontSize: 11, fontWeight: FontWeight.w700),
-      ),
-    );
-  }
-
-  String _langLabel() {
-    final src = job.sourceLang == 'auto'
-        ? 'تلقائي'
-        : (languages[job.sourceLang] ?? job.sourceLang);
-    final tgt = languages[job.targetLang] ?? job.targetLang;
-    final extra = (job.pageCount != null && job.type == 'manga')
-        ? ' • ${job.pageCount} صفحة'
-        : '';
-    return 'من $src إلى $tgt$extra';
   }
 }

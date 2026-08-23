@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 
 import '../models/video_job.dart';
 import '../theme.dart';
+import 'status_badge.dart';
+import 'status_icon.dart';
 
 class JobCard extends StatelessWidget {
   const JobCard({
@@ -23,14 +25,14 @@ class JobCard extends StatelessWidget {
   Widget build(BuildContext context) {
     return Card(
       child: Padding(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.all(AppSpacing.s4),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Row(
               children: [
-                _StatusIcon(status: job.status, failed: job.isFailed),
-                const SizedBox(width: 12),
+                StatusIcon(status: job.status, failed: job.isFailed),
+                const SizedBox(width: AppSpacing.s3),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -45,49 +47,45 @@ class JobCard extends StatelessWidget {
                           fontSize: 15,
                         ),
                       ),
-                      const SizedBox(height: 4),
+                      const SizedBox(height: AppSpacing.s1),
                       Text(
                         _languagesLabel(),
-                        style: const TextStyle(
+                        style: AppTextStyles.bodySmall.copyWith(
                           color: AppColors.textSecondary,
-                          fontSize: 12,
                         ),
                       ),
                     ],
                   ),
                 ),
-                _StatusBadge(status: job.status, failed: job.isFailed),
+                StatusBadge(status: job.status, failed: job.isFailed),
               ],
             ),
-            const SizedBox(height: 14),
+            const SizedBox(height: AppSpacing.s3),
             if (job.isActive) ...[
               ClipRRect(
-                borderRadius: BorderRadius.circular(8),
+                borderRadius: AppRadius.rMd,
                 child: LinearProgressIndicator(
                   value: job.progress > 0 ? job.progress / 100 : null,
-                  minHeight: 8,
+                  minHeight: 6,
                   backgroundColor: AppColors.surfaceLight,
                   color: _progressColor,
                 ),
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: AppSpacing.s2),
               Row(
                 children: [
                   Expanded(
                     child: Text(
                       job.stageMessage,
-                      style: const TextStyle(
+                      style: AppTextStyles.bodySmall.copyWith(
                         color: AppColors.textSecondary,
-                        fontSize: 12,
                       ),
                     ),
                   ),
                   Text(
                     '${job.progress}%',
-                    style: const TextStyle(
-                      color: AppColors.primary,
-                      fontWeight: FontWeight.w800,
-                      fontSize: 13,
+                    style: AppTextStyles.bodySmall.copyWith(
+                      color: AppColors.textSecondary,
                     ),
                   ),
                 ],
@@ -100,12 +98,9 @@ class JobCard extends StatelessWidget {
                 style: const TextStyle(color: AppColors.danger, fontSize: 12),
               )
             else if (job.isDone)
-              _DownloadButton(
-                job: job,
-                onDownload: onDownload,
-              ),
+              _DownloadButton(job: job, onDownload: onDownload),
             if (job.isActive && onCancel != null) ...[
-              const SizedBox(height: 8),
+              const SizedBox(height: AppSpacing.s2),
               SizedBox(
                 width: double.infinity,
                 child: OutlinedButton.icon(
@@ -121,7 +116,7 @@ class JobCard extends StatelessWidget {
               ),
             ] else if ((job.isDone || job.isFailed || job.isCanceled) &&
                 onDelete != null) ...[
-              const SizedBox(height: 8),
+              const SizedBox(height: AppSpacing.s2),
               SizedBox(
                 width: double.infinity,
                 child: OutlinedButton.icon(
@@ -132,9 +127,7 @@ class JobCard extends StatelessWidget {
                     padding: const EdgeInsets.symmetric(vertical: 10),
                   ),
                   icon: const Icon(Icons.delete_outline, size: 18),
-                  label: Text(
-                    job.isDone ? 'حذف الفيديو' : 'حذف',
-                  ),
+                  label: Text(job.isDone ? 'حذف الفيديو' : 'حذف'),
                 ),
               ),
             ],
@@ -149,7 +142,7 @@ class JobCard extends StatelessWidget {
       case 'transcribing':
         return AppColors.primary;
       case 'translating':
-        return AppColors.secondary;
+        return AppColors.primary;
       case 'burning':
         return AppColors.warning;
       default:
@@ -163,80 +156,6 @@ class JobCard extends StatelessWidget {
         : (languages[job.sourceLang] ?? job.sourceLang);
     final tgt = languages[job.targetLang] ?? job.targetLang;
     return 'من $src إلى $tgt';
-  }
-}
-
-class _StatusIcon extends StatelessWidget {
-  const _StatusIcon({required this.status, required this.failed});
-
-  final String status;
-  final bool failed;
-
-  @override
-  Widget build(BuildContext context) {
-    IconData icon;
-    Color color;
-    if (failed) {
-      icon = Icons.error_outline;
-      color = AppColors.danger;
-    } else if (status == 'done') {
-      icon = Icons.check_circle;
-      color = AppColors.success;
-    } else if (status == 'burning') {
-      icon = Icons.local_fire_department;
-      color = AppColors.warning;
-    } else if (status == 'translating') {
-      icon = Icons.translate;
-      color = AppColors.secondary;
-    } else {
-      icon = Icons.downloading;
-      color = AppColors.primary;
-    }
-    return Container(
-      width: 42,
-      height: 42,
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.15),
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: Icon(icon, color: color, size: 24),
-    );
-  }
-}
-
-class _StatusBadge extends StatelessWidget {
-  const _StatusBadge({required this.status, required this.failed});
-
-  final String status;
-  final bool failed;
-
-  @override
-  Widget build(BuildContext context) {
-    final (label, color) = switch ((failed, status)) {
-      (true, _) => ('فشل', AppColors.danger),
-      (false, 'done') => ('مكتمل', AppColors.success),
-      (false, 'canceled') => ('ملغى', AppColors.textSecondary),
-      (false, 'canceling') => ('إيقاف...', AppColors.warning),
-      (false, 'burning') => ('الحرق', AppColors.warning),
-      (false, 'translating') => ('ترجمة', AppColors.secondary),
-      (false, 'transcribing') => ('تفريغ', AppColors.primary),
-      _ => ('انتظار', AppColors.textSecondary),
-    };
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.12),
-        borderRadius: BorderRadius.circular(20),
-      ),
-      child: Text(
-        label,
-        style: TextStyle(
-          color: color,
-          fontSize: 11,
-          fontWeight: FontWeight.w700,
-        ),
-      ),
-    );
   }
 }
 
@@ -285,9 +204,11 @@ class _DownloadButtonState extends State<_DownloadButton> {
                 ),
               )
             : Icon(_saved ? Icons.check_circle : Icons.download_for_offline),
-        label: Text(_downloading
-            ? 'جارٍ التحميل...'
-            : (_saved ? 'تم الحفظ' : 'تحميل الفيديو المترجم')),
+        label: Text(
+          _downloading
+              ? 'جارٍ التحميل...'
+              : (_saved ? 'تم الحفظ' : 'تحميل الفيديو المترجم'),
+        ),
       ),
     );
   }

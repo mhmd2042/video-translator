@@ -15,8 +15,8 @@ import '../services/api_service.dart';
 import '../services/local_transcriber.dart';
 import '../services/relay_server.dart';
 import '../theme.dart';
-import '../widgets/animated_background.dart';
-import '../widgets/entrance.dart';
+import '../widgets/app_logo.dart';
+import '../widgets/empty_state.dart';
 import '../widgets/job_card.dart';
 import '../widgets/language_picker.dart';
 import 'doc_screen.dart';
@@ -72,8 +72,19 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     final result = await FilePicker.platform.pickFiles(
       type: FileType.custom,
       allowedExtensions: [
-        'mp4', 'mkv', 'mov', 'avi', 'webm', 'm4v',
-        'flv', 'wmv', 'mpg', 'mpeg', '3gp', 'ts', 'm2ts',
+        'mp4',
+        'mkv',
+        'mov',
+        'avi',
+        'webm',
+        'm4v',
+        'flv',
+        'wmv',
+        'mpg',
+        'mpeg',
+        '3gp',
+        'ts',
+        'm2ts',
       ],
       allowMultiple: true,
     );
@@ -92,9 +103,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('تعذر رفع الفيديوهات: $e')),
-        );
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('تعذر رفع الفيديوهات: $e')));
       }
     } finally {
       if (mounted) setState(() => _uploading = false);
@@ -103,7 +114,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   Future<void> _processLocally(File file) async {
     final id = DateTime.now().millisecondsSinceEpoch.toString();
-    final model = _quality == 'pro' ? WhisperModel.mediumEnQ8 : WhisperModel.baseEnQ8;
+    final model = _quality == 'pro'
+        ? WhisperModel.mediumEnQ8
+        : WhisperModel.baseEnQ8;
     final job = VideoJob(
       id: id,
       filename: file.uri.pathSegments.last,
@@ -125,20 +138,23 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       String? error,
     }) {
       if (!mounted) return;
-      ref.read(videoJobsProvider.notifier).updateJob(id, (j) => j.copyWith(
-            status: status,
-            progress: progress,
-            stageMessage: msg,
-            outputUrl: outputUrl,
-            error: error,
-          ));
+      ref
+          .read(videoJobsProvider.notifier)
+          .updateJob(
+            id,
+            (j) => j.copyWith(
+              status: status,
+              progress: progress,
+              stageMessage: msg,
+              outputUrl: outputUrl,
+              error: error,
+            ),
+          );
     }
 
     try {
       void checkCancel() {
-        if (_cancelRequests.contains(id)) {
-          throw Exception('canceled');
-        }
+        if (_cancelRequests.contains(id)) throw Exception('canceled');
       }
 
       checkCancel();
@@ -160,12 +176,14 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           );
         },
       );
-      if (segments.isEmpty) {
-        throw Exception('لم يُعثر على كلام في الفيديو');
-      }
+      if (segments.isEmpty) throw Exception('لم يُعثر على كلام في الفيديو');
 
       checkCancel();
-      update(status: 'translating', progress: 30, msg: 'ترجمة ${segments.length} مقطع...');
+      update(
+        status: 'translating',
+        progress: 30,
+        msg: 'ترجمة ${segments.length} مقطع...',
+      );
       final api = ref.read(apiServiceProvider);
       final map = await api.translateBatch(
         segments: segments.map((s) => s.toJson()).toList(),
@@ -203,22 +221,19 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     }
   }
 
-  static const _mediaChannel =
-      MethodChannel('com.videotrans.video_translator/media');
+  static const _mediaChannel = MethodChannel(
+    'com.videotrans.video_translator/media',
+  );
 
   Future<void> _downloadVideo(VideoJob job) async {
     final outUrl = job.outputUrl;
-    if (outUrl == null) {
-      throw Exception('لا يوجد ملف جاهز للتحميل');
-    }
+    if (outUrl == null) throw Exception('لا يوجد ملف جاهز للتحميل');
     final api = ref.read(apiServiceProvider);
     final res = await http.get(
       Uri.parse('${api.baseUrl}$outUrl'),
       headers: ApiService.authHeaders,
     );
-    if (res.statusCode != 200) {
-      throw Exception('HTTP ${res.statusCode}');
-    }
+    if (res.statusCode != 200) throw Exception('HTTP ${res.statusCode}');
 
     final base = job.filename.split('.');
     final name = '${base.first}_translated.mp4';
@@ -229,10 +244,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     String savedPath;
     String? savedTo;
     try {
-      savedPath = await _mediaChannel.invokeMethod<String>(
-        'saveVideo',
-        {'path': temp.path, 'displayName': name},
-      ) ?? temp.path;
+      savedPath =
+          await _mediaChannel.invokeMethod<String>('saveVideo', {
+            'path': temp.path,
+            'displayName': name,
+          }) ??
+          temp.path;
       if (savedPath != temp.path) savedTo = savedPath;
     } on PlatformException {
       savedPath = temp.path;
@@ -262,161 +279,84 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     final jobsState = ref.watch(videoJobsProvider);
     final languages = ref.watch(languagesProvider);
     final langs = languages.valueOrNull ?? ApiService.fallbackLanguages;
-    final connected = ref.watch(apiServiceProvider).baseUrl.isNotEmpty;
+    final connStatus = ref.watch(connectionProvider);
 
     return Scaffold(
-      body: Stack(
-        children: [
-          _buildBackground(),
-          SafeArea(
-            child: RefreshIndicator(
-              color: AppColors.primary,
-              onRefresh: () async {
-                await ref.read(videoJobsProvider.notifier).refresh();
-              },
-              child: CustomScrollView(
-                slivers: [
-                  SliverToBoxAdapter(child: _buildHeader(connected)),
-                  SliverToBoxAdapter(child: _buildSettingsCard(langs)),
-                  SliverToBoxAdapter(child: _buildSectionTitle(jobsState)),
-                  SliverPadding(
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    sliver: _buildJobsList(jobsState, langs),
-                  ),
-                  const SliverToBoxAdapter(child: SizedBox(height: 120)),
-                ],
-              ),
-            ),
-          ),
-          _buildFloatingUploadButton(),
-        ],
+      body: SafeArea(
+        child: Column(
+          children: [
+            _buildHeader(connStatus),
+            _buildSettingsCard(langs),
+            _buildSectionTitle(jobsState),
+            Expanded(child: _buildJobsList(jobsState, langs)),
+            _buildUploadButton(),
+          ],
+        ),
       ),
     );
   }
 
-  Widget _buildBackground() {
-    return const AnimatedBackground();
-  }
-
-  Widget _buildHeader(bool connected) {
+  Widget _buildHeader(ConnectionStatus connStatus) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 20, 20, 8),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+      child: Row(
         children: [
-          Row(
-            children: [
-              const Entrance(
-                child: AppLogo(size: 46),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        const Text(
-                          'مترجم الفيديو',
-                          style: TextStyle(
-                            fontSize: 26,
-                            fontWeight: FontWeight.w900,
-                            color: AppColors.textPrimary,
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        ShaderMask(
-                          shaderCallback: (bounds) => LinearGradient(
-                            colors: [
-                              AppColors.primary,
-                              AppColors.secondary,
-                            ],
-                          ).createShader(bounds),
-                          child: const Icon(
-                            Icons.auto_awesome,
-                            size: 18,
-                            color: Colors.white,
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 4),
-                    const Text(
-                      'ترجم وحرّق الترجمة على فيديوهاتك بالذكاء الاصطناعي',
-                      style: TextStyle(color: AppColors.textSecondary),
-                    ),
-                  ],
-                ),
-              ),
-            ],
+          const AppLogo(size: 36),
+          const SizedBox(width: AppSpacing.s3),
+          Expanded(
+            child: Text(
+              'مترجم الفيديو',
+              style: AppTextStyles.title.copyWith(fontSize: 18),
+            ),
           ),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              _docButton(),
-              const SizedBox(width: 10),
-              _serverStatus(connected),
-            ],
-          ),
-          const SizedBox(height: 20),
-          Entrance(
-            delay: const Duration(milliseconds: 120),
-            child: _buildStatsRow(),
-          ),
+          _docButton(),
+          const SizedBox(width: AppSpacing.s2),
+          _serverStatus(connStatus),
         ],
       ),
     );
   }
 
   Widget _docButton() {
-    return Tooltip(
-      message: 'ترجمة روايات ومانجا',
-      child: InkWell(
-        onTap: () => Navigator.push(
-          context,
-          MaterialPageRoute(builder: (_) => const DocScreen()),
-        ),
-        borderRadius: BorderRadius.circular(24),
-        child: Container(
-          width: 40,
-          height: 40,
-          decoration: BoxDecoration(
-            color: AppColors.secondary.withValues(alpha: 0.15),
-            shape: BoxShape.circle,
-          ),
-          child: const Icon(
-            Icons.auto_stories,
-            color: AppColors.secondary,
-            size: 22,
-          ),
-        ),
+    return IconButton(
+      onPressed: () => Navigator.push(
+        context,
+        MaterialPageRoute(builder: (_) => const DocScreen()),
       ),
+      icon: const Icon(Icons.auto_stories, size: 22),
+      tooltip: 'روايات ومانجا',
+      color: AppColors.textSecondary,
     );
   }
 
-  Widget _serverStatus(bool connected) {
-    return Tooltip(
-      message: connected
-          ? 'متصل بالخادم: ${ref.read(apiServiceProvider).baseUrl}'
-          : 'غير متصل — اضغط لتغيير عنوان الخادم',
-      child: InkWell(
-        onTap: _showServerDialog,
-        borderRadius: BorderRadius.circular(24),
-        child: Container(
-          width: 40,
-          height: 40,
-          decoration: BoxDecoration(
-            color: (connected ? AppColors.success : AppColors.danger)
-                .withValues(alpha: 0.15),
-            shape: BoxShape.circle,
-          ),
-          child: Icon(
-            connected ? Icons.cloud_done : Icons.cloud_off,
-            color: connected ? AppColors.success : AppColors.danger,
-            size: 22,
-          ),
-        ),
+  Widget _serverStatus(ConnectionStatus connStatus) {
+    final (icon, color, tooltip) = switch (connStatus) {
+      ConnectionStatus.connected => (
+        Icons.cloud_done,
+        AppColors.success,
+        'متصل بالخادم',
       ),
+      ConnectionStatus.connecting => (
+        Icons.cloud_sync,
+        AppColors.warning,
+        'جارٍ التحقق...',
+      ),
+      ConnectionStatus.offline => (
+        Icons.cloud_off,
+        AppColors.danger,
+        'غير متصل — اضغط لتغيير العنوان',
+      ),
+      ConnectionStatus.error => (
+        Icons.cloud_off,
+        AppColors.danger,
+        'خطأ في الاتصال — اضغط لتغيير العنوان',
+      ),
+    };
+    return IconButton(
+      onPressed: _showServerDialog,
+      icon: Icon(icon, size: 22),
+      tooltip: tooltip,
+      color: color,
     );
   }
 
@@ -429,7 +369,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         backgroundColor: AppColors.surface,
         title: const Text(
           'عنوان الخادم',
-          style: TextStyle(fontWeight: FontWeight.w800),
+          style: TextStyle(fontWeight: FontWeight.w700),
         ),
         content: Column(
           mainAxisSize: MainAxisSize.min,
@@ -437,10 +377,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           children: [
             const Text(
               'أدخل عنوان الخادم الذي يعمل عليه الباك-إند.\n'
-              'مثال للهاتف الحقيقي: http://172.16.1.188:8001',
+              'مثال: http://172.16.1.188:8001',
               style: TextStyle(color: AppColors.textSecondary, fontSize: 13),
             ),
-            const SizedBox(height: 14),
+            const SizedBox(height: 12),
             TextField(
               controller: controller,
               keyboardType: TextInputType.url,
@@ -460,9 +400,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             onPressed: () async {
               var url = controller.text.trim();
               url = url.replaceAll(RegExp(r'/$'), '');
-              if (!url.startsWith('http')) {
-                url = 'http://$url';
-              }
+              if (!url.startsWith('http')) url = 'http://$url';
               final uri = Uri.tryParse(url);
               if (uri != null &&
                   uri.scheme == 'https' &&
@@ -471,7 +409,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               }
               Navigator.pop(ctx, url);
             },
-            child: const Text('حفظ وإعادة الاتصال'),
+            child: const Text('حفظ'),
           ),
         ],
       ),
@@ -482,52 +420,67 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     if (!mounted) return;
     api.baseUrl = result;
     api.disconnect();
+    await api.checkHealth();
     ref.read(videoJobsProvider.notifier).refresh();
   }
 
-  Widget _buildStatsRow() {
-    final jobsState = ref.watch(videoJobsProvider);
-    return Row(
-      children: [
-        _statCard(Icons.video_library, jobsState.jobs.length, 'فيديوهات', AppColors.primary),
-        const SizedBox(width: 12),
-        _statCard(Icons.hourglass_top, jobsState.activeCount, 'قيد المعالجة', AppColors.warning),
-        const SizedBox(width: 12),
-        _statCard(Icons.check_circle, jobsState.doneCount, 'مكتملة', AppColors.success),
-        const SizedBox(width: 12),
-        _statCard(Icons.download_done, jobsState.totalDownloads, 'تحميلات', AppColors.secondary),
-      ],
-    );
-  }
-
-  Widget _statCard(IconData icon, int value, String label, Color color) {
-    return Expanded(
+  Widget _buildSettingsCard(Map<String, String> langs) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
       child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 8),
+        padding: const EdgeInsets.all(AppSpacing.s3),
         decoration: BoxDecoration(
-          color: AppColors.surface.withValues(alpha: 0.7),
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(
-            color: color.withValues(alpha: 0.25),
-          ),
+          color: AppColors.surface,
+          borderRadius: AppRadius.rMd,
+          border: Border.all(color: AppColors.border),
         ),
         child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Icon(icon, color: color, size: 20),
-            const SizedBox(height: 6),
-            Text(
-              '$value',
-              style: const TextStyle(
-                color: AppColors.textPrimary,
-                fontWeight: FontWeight.w900,
-                fontSize: 18,
-              ),
+            Row(
+              children: [
+                Expanded(
+                  child: LanguagePicker(
+                    label: 'لغة الفيديو',
+                    value: _sourceLang,
+                    languages: langs,
+                    onChanged: (v) => setState(() => _sourceLang = v),
+                    allowAuto: true,
+                  ),
+                ),
+                const Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 6),
+                  child: Icon(
+                    Icons.arrow_forward,
+                    color: AppColors.textSecondary,
+                    size: 16,
+                  ),
+                ),
+                Expanded(
+                  child: LanguagePicker(
+                    label: 'لغة الترجمة',
+                    value: _targetLang,
+                    languages: langs,
+                    onChanged: (v) => setState(() => _targetLang = v),
+                  ),
+                ),
+              ],
             ),
-            Text(
-              label,
-              style: TextStyle(
-                color: AppColors.textSecondary,
-                fontSize: 10,
+            const SizedBox(height: AppSpacing.s2),
+            SegmentedButton<String>(
+              segments: const [
+                ButtonSegment(value: 'fast', label: Text('سريع')),
+                ButtonSegment(value: 'pro', label: Text('احترافي')),
+              ],
+              selected: {_quality},
+              onSelectionChanged: (s) => setState(() => _quality = s.first),
+              style: ButtonStyle(
+                visualDensity: VisualDensity.compact,
+                foregroundColor: WidgetStatePropertyAll(AppColors.textPrimary),
+                backgroundColor: WidgetStatePropertyAll(AppColors.surface),
+                side: WidgetStatePropertyAll(
+                  BorderSide(color: AppColors.border),
+                ),
               ),
             ),
           ],
@@ -536,142 +489,26 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     );
   }
 
-  Widget _buildSettingsCard(Map<String, String> langs) {
-    return Entrance(
-      delay: const Duration(milliseconds: 200),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-        child: Container(
-          padding: const EdgeInsets.all(20),
-          decoration: BoxDecoration(
-            color: AppColors.surface,
-            borderRadius: BorderRadius.circular(20),
-            border: Border.all(color: AppColors.primary.withValues(alpha: 0.2)),
-            boxShadow: [
-              BoxShadow(
-                color: AppColors.primary.withValues(alpha: 0.1),
-                blurRadius: 30,
-                offset: const Offset(0, 8),
-              ),
-            ],
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Row(
-                children: [
-                  Icon(Icons.settings_suggest, color: AppColors.primary, size: 20),
-                  SizedBox(width: 8),
-                  Text(
-                    'إعدادات الترجمة',
-                    style: TextStyle(
-                      fontWeight: FontWeight.w800,
-                      fontSize: 16,
-                      color: AppColors.textPrimary,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 16),
-              Row(
-                children: [
-                  Expanded(
-                    child: LanguagePicker(
-                      label: 'لغة الفيديو الأصلي',
-                      value: _sourceLang,
-                      languages: langs,
-                      onChanged: (v) => setState(() => _sourceLang = v),
-                      allowAuto: true,
-                    ),
-                  ),
-                  const Padding(
-                    padding: EdgeInsets.symmetric(horizontal: 12),
-                    child: Icon(Icons.arrow_forward, color: AppColors.primary),
-                  ),
-                  Expanded(
-                    child: LanguagePicker(
-                      label: 'لغة الترجمة',
-                      value: _targetLang,
-                      languages: langs,
-                      onChanged: (v) => setState(() => _targetLang = v),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 16),
-              Row(
-                children: [
-                  const Icon(Icons.graphic_eq, color: AppColors.primary, size: 20),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: SegmentedButton<String>(
-                      segments: const [
-                        ButtonSegment(
-                          value: 'fast',
-                          label: Text('سريع'),
-                          icon: Icon(Icons.bolt),
-                        ),
-                        ButtonSegment(
-                          value: 'pro',
-                          label: Text('احترافي'),
-                          icon: Icon(Icons.workspace_premium),
-                        ),
-                      ],
-                      selected: {_quality},
-                      onSelectionChanged: (s) =>
-                          setState(() => _quality = s.first),
-                      style: ButtonStyle(
-                        visualDensity: VisualDensity.compact,
-                        foregroundColor: WidgetStatePropertyAll(
-                          AppColors.textPrimary,
-                        ),
-                        backgroundColor: WidgetStatePropertyAll(
-                          AppColors.surface,
-                        ),
-                        side: WidgetStatePropertyAll(
-                          const BorderSide(color: AppColors.primary, width: 1),
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              if (_quality == 'pro')
-                const Padding(
-                  padding: EdgeInsets.only(top: 8, right: 28),
-                  child: Text(
-                    'يفرّغ داخل الهاتف بنموذج أكبر (أعلى دقة) — أبطأ قليلاً لكن النتيجة أوضح',
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: AppColors.textSecondary,
-                    ),
-                  ),
-                ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
   Widget _buildSectionTitle(VideoJobsState jobsState) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 12, 20, 8),
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
       child: Row(
         children: [
-          const Text(
-            'فيديوهاتي',
-            style: TextStyle(
-              fontSize: 18,
-              fontWeight: FontWeight.w900,
-              color: AppColors.textPrimary,
-            ),
-          ),
-          const Spacer(),
-          if (jobsState.jobs.isNotEmpty)
+          Text('فيديوهاتي', style: AppTextStyles.subtitle),
+          if (jobsState.jobs.isNotEmpty) ...[
+            const SizedBox(width: 6),
             Text(
-              '${jobsState.jobs.length} فيديو',
-              style: const TextStyle(color: AppColors.textSecondary),
+              '${jobsState.jobs.length}',
+              style: AppTextStyles.caption.copyWith(
+                color: AppColors.textSecondary,
+              ),
+            ),
+          ],
+          const Spacer(),
+          if (jobsState.activeCount > 0)
+            Text(
+              'نشطة: ${jobsState.activeCount}',
+              style: AppTextStyles.caption.copyWith(color: AppColors.primary),
             ),
         ],
       ),
@@ -680,35 +517,21 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   Widget _buildJobsList(VideoJobsState jobsState, Map<String, String> langs) {
     if (jobsState.loading) {
-      return const SliverToBoxAdapter(
-        child: Padding(
-          padding: EdgeInsets.all(40),
-          child: Center(child: CircularProgressIndicator()),
-        ),
+      return const Center(
+        child: CircularProgressIndicator(color: AppColors.primary),
       );
     }
     if (jobsState.jobs.isEmpty) {
-      return const SliverToBoxAdapter(
-        child: Padding(
-          padding: EdgeInsets.all(40),
-          child: Column(
-            children: [
-              Icon(Icons.video_library_outlined, size: 80, color: AppColors.textSecondary),
-              SizedBox(height: 16),
-              Text(
-                'لا توجد فيديوهات بعد\nاضغط زر الرفع لبدء الترجمة',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: AppColors.textSecondary, height: 1.6),
-              ),
-            ],
-          ),
-        ),
+      return const EmptyState(
+        icon: Icons.video_library_outlined,
+        message: 'لا توجد فيديوهات بعد\nاضغط زر الإضافة لبدء الترجمة',
       );
     }
-    return SliverList.builder(
+    return ListView.builder(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
       itemCount: jobsState.jobs.length,
       itemBuilder: (context, i) => Padding(
-        padding: const EdgeInsets.only(bottom: 12),
+        padding: const EdgeInsets.only(bottom: 6),
         child: Dismissible(
           key: ValueKey(jobsState.jobs[i].id),
           direction: DismissDirection.endToStart,
@@ -717,9 +540,13 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             padding: const EdgeInsets.only(left: 20),
             decoration: BoxDecoration(
               color: AppColors.danger,
-              borderRadius: BorderRadius.circular(16),
+              borderRadius: AppRadius.rMd,
             ),
-            child: const Icon(Icons.delete_outline, color: Colors.white, size: 28),
+            child: const Icon(
+              Icons.delete_outline,
+              color: Colors.white,
+              size: 24,
+            ),
           ),
           confirmDismiss: (_) async {
             final job = jobsState.jobs[i];
@@ -731,17 +558,27 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               return false;
             }
             return await showDialog<bool>(
-              context: context,
-              builder: (ctx) => AlertDialog(
-                backgroundColor: AppColors.surface,
-                title: const Text('حذف المهمة', textDirection: TextDirection.rtl),
-                content: const Text('هل تريد حذف هذه المهمة نهائياً؟', textDirection: TextDirection.rtl),
-                actions: [
-                  TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
-                  TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('حذف', style: TextStyle(color: AppColors.danger))),
-                ],
-              ),
-            ) ?? false;
+                  context: context,
+                  builder: (ctx) => AlertDialog(
+                    backgroundColor: AppColors.surface,
+                    title: const Text('حذف المهمة'),
+                    content: const Text('هل تريد حذف هذه المهمة؟'),
+                    actions: [
+                      TextButton(
+                        onPressed: () => Navigator.pop(ctx, false),
+                        child: const Text('إلغاء'),
+                      ),
+                      TextButton(
+                        onPressed: () => Navigator.pop(ctx, true),
+                        child: const Text(
+                          'حذف',
+                          style: TextStyle(color: AppColors.danger),
+                        ),
+                      ),
+                    ],
+                  ),
+                ) ??
+                false;
           },
           onDismissed: (_) => _deleteJob(jobsState.jobs[i]),
           child: JobCard(
@@ -756,105 +593,30 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     );
   }
 
-  Widget _buildFloatingUploadButton() {
-    return Positioned(
-      left: 16,
-      right: 16,
-      bottom: 16,
-      child: Entrance(
-        delay: const Duration(milliseconds: 300),
-        child: _UploadPulse(
-          active: !_uploading,
-          child: ElevatedButton.icon(
-            onPressed: _uploading ? null : _pickAndUpload,
-            style: ElevatedButton.styleFrom(
-              backgroundColor: AppColors.primary,
-              minimumSize: const Size.fromHeight(56),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(18),
-              ),
-            ),
-            icon: _uploading
-                ? const SizedBox(
-                    width: 20,
-                    height: 20,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: Colors.white,
-                    ),
-                  )
-                : const Icon(Icons.add_to_queue),
-            label: Text(
-              _uploading
-                  ? 'جارٍ الرفع...'
-                  : 'إضافة فيديوهات (يمكن اختيار عدة فيديوهات)',
-              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
-            ),
-          ),
+  Widget _buildUploadButton() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+      child: ElevatedButton.icon(
+        onPressed: _uploading ? null : _pickAndUpload,
+        style: ElevatedButton.styleFrom(
+          backgroundColor: AppColors.primary,
+          minimumSize: const Size.fromHeight(44),
+        ),
+        icon: _uploading
+            ? const SizedBox(
+                width: 18,
+                height: 18,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: Colors.white,
+                ),
+              )
+            : const Icon(Icons.add, size: 20),
+        label: Text(
+          _uploading ? 'جارٍ الرفع...' : 'إضافة فيديو',
+          style: AppTextStyles.subtitle,
         ),
       ),
-    );
-  }
-
-  @override
-  void dispose() {
-    super.dispose();
-  }
-}
-
-/// Softly pulses the upload button while idle, drawing attention to it.
-class _UploadPulse extends StatefulWidget {
-  const _UploadPulse({required this.child, required this.active});
-
-  final Widget child;
-  final bool active;
-
-  @override
-  State<_UploadPulse> createState() => _UploadPulseState();
-}
-
-class _UploadPulseState extends State<_UploadPulse>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _controller;
-
-  @override
-  void initState() {
-    super.initState();
-    _controller = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 1600),
-    );
-    if (widget.active) _controller.repeat(reverse: true);
-  }
-
-  @override
-  void didUpdateWidget(covariant _UploadPulse oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.active != oldWidget.active) {
-      if (widget.active) {
-        _controller.repeat(reverse: true);
-      } else {
-        _controller.stop();
-        _controller.value = 0;
-      }
-    }
-  }
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: _controller,
-      builder: (context, child) {
-        final t = Curves.easeInOut.transform(_controller.value);
-        return Transform.scale(scale: 1 + 0.015 * t, child: child);
-      },
-      child: widget.child,
     );
   }
 }

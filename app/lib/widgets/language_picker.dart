@@ -30,41 +30,39 @@ class LanguagePicker extends StatelessWidget {
       children: [
         Text(
           label,
-          style: const TextStyle(
-            color: AppColors.textSecondary,
-            fontSize: 13,
-            fontWeight: FontWeight.w600,
+          style: AppTextStyles.label.copyWith(
+            color: AppTextStyles.label.color ?? AppColors.textSecondary,
           ),
         ),
-        const SizedBox(height: 8),
+        const SizedBox(height: AppSpacing.s2),
         Container(
           decoration: BoxDecoration(
             color: AppColors.surfaceLight,
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: AppColors.primary.withValues(alpha: 0.3)),
+            borderRadius: AppRadius.rMd,
+            border: Border.all(color: AppColors.border),
           ),
           padding: const EdgeInsets.symmetric(horizontal: 8),
-            child: DropdownButton<String>(
+          child: DropdownButton<String>(
             value: items.isEmpty
                 ? null
                 : (items.containsKey(value) ? value : items.keys.first),
             isExpanded: true,
             underline: const SizedBox.shrink(),
             dropdownColor: AppColors.surfaceLight,
-            icon: const Icon(Icons.language, color: AppColors.primary),
-            style: const TextStyle(
+            icon: const Icon(
+              Icons.arrow_drop_down,
+              color: AppColors.textSecondary,
+            ),
+            style: AppTextStyles.subtitle.copyWith(
               color: AppColors.textPrimary,
-              fontSize: 15,
-              fontWeight: FontWeight.w600,
             ),
             items: items.entries
-                .map((e) => DropdownMenuItem(
-                      value: e.key,
-                      child: Text(
-                        e.value,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ))
+                .map(
+                  (e) => DropdownMenuItem(
+                    value: e.key,
+                    child: Text(e.value, overflow: TextOverflow.ellipsis),
+                  ),
+                )
                 .toList(),
             onChanged: (v) {
               if (v != null) onChanged(v);
