@@ -42,9 +42,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }
 
   Future<void> _init() async {
-    try {
-      await RelayServer.instance.start();
-    } catch (_) {}
+    // C2: RelayServer is OFF by default. It used to start automatically and
+    // listen on all interfaces (0.0.0.0:8899) with no authentication. It is
+    // only started manually now, on loopback, when the operator explicitly
+    // needs the phone-relay translation path.
     unawaited(_registerRelayLoop());
   }
 
@@ -400,7 +401,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 keyboardType: TextInputType.url,
                 textDirection: TextDirection.ltr,
                 decoration: const InputDecoration(
-                  hintText: 'http://192.168.1.15:8080',
+                  hintText: 'http://<ip>:8001',
                   prefixIcon: Icon(Icons.dns, size: 20),
                 ),
                 onChanged: (_) => setDialogState(() {
@@ -522,12 +523,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   String _normalizeUrl(String raw) {
     var url = raw.trim().replaceAll(RegExp(r'/$'), '');
     if (url.isNotEmpty && !url.startsWith('http')) url = 'http://$url';
-    final uri = Uri.tryParse(url);
-    if (uri != null &&
-        uri.scheme == 'https' &&
-        RegExp(r'^\d{1,3}(\.\d{1,3}){3}$').hasMatch(uri.host)) {
-      url = url.replaceFirst('https://', 'http://');
-    }
+    // C6: an explicit https:// scheme is NEVER downgraded to http://.
     return url;
   }
 

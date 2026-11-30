@@ -1,3 +1,9 @@
+# DEPRECATED - do not run or deploy this server.
+# The canonical server is s8/s8_server.py on the Termux phone (Galaxy S8+),
+# reached only over Tailscale for personal trial use. This backend/ FastAPI
+# server has NO authentication at all (see analysis REPORT.md, C1) and is
+# kept for reference only. If it is ever revived, add the same X-Auth-Token
+# check used by s8_server.py to every route first.
 import asyncio
 import subprocess
 import uuid
@@ -28,6 +34,20 @@ app.add_middleware(
 )
 
 MAX_CONCURRENT = int(__import__("os").environ.get("MAX_CONCURRENT", "2"))
+
+# C5: upload size limits - 500 MB for video, 10 MB for JSON/text bodies.
+# Requests whose declared Content-Length exceeds the limit are rejected
+# with 413 before the body is read into memory.
+MAX_VIDEO_UPLOAD_BYTES = 500 * 1024 * 1024
+MAX_TEXT_BODY_BYTES = 10 * 1024 * 1024
+
+
+def _content_length_over(request: Request, limit: int) -> bool:
+    """True when the declared Content-Length exceeds `limit`."""
+    try:
+        return int(request.headers.get("content-length") or 0) > limit
+    except ValueError:
+        return False
 executor = ThreadPoolExecutor(max_workers=MAX_CONCURRENT)
 
 jobs: dict[str, Job] = {}
@@ -130,6 +150,8 @@ async def get_job(job_id: str):
 
 @app.post("/upload")
 async def upload(request: Request):
+    if _content_length_over(request, MAX_VIDEO_UPLOAD_BYTES):
+        return JSONResponse(status_code=413, content={"error": "request too large", "limit_bytes": MAX_VIDEO_UPLOAD_BYTES})
     form = await request.form()
     source_lang = str(form.get("source_lang") or "auto")
     target_lang = str(form.get("target_lang") or "")
@@ -178,6 +200,8 @@ def get_output(filename: str):
 @app.post("/burn")
 async def burn(request: Request):
     """Burn an already-translated SRT into a video (used by the on-device flow)."""
+    if _content_length_over(request, MAX_VIDEO_UPLOAD_BYTES):
+        return JSONResponse(status_code=413, content={"error": "request too large", "limit_bytes": MAX_VIDEO_UPLOAD_BYTES})
     form = await request.form()
     target_lang = str(form.get("target_lang") or "")
     raw_srt = form.get("srt") or ""
@@ -284,6 +308,8 @@ def test_translate(source_lang: str = Form("en"), target_lang: str = Form("ar"))
 @app.post("/translate-batch")
 async def translate_batch(request: Request):
     """Translate a batch of subtitle segments (used by the on-device flow)."""
+    if _content_length_over(request, MAX_TEXT_BODY_BYTES):
+        return JSONResponse(status_code=413, content={"error": "request too large", "limit_bytes": MAX_TEXT_BODY_BYTES})
     try:
         body = await request.json()
     except Exception:  # noqa: BLE001

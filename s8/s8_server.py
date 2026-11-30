@@ -97,6 +97,20 @@ DOC_LOCK = threading.Lock()
 _MAX_FILE_AGE_S = 86400  # 24 hours
 _MAX_CACHE_ENTRIES = 2000
 
+# --- Upload size limits (C5) -------------------------------------------------
+# Oversized request bodies are rejected early in do_POST (413). Videos are
+# capped at 500 MB, JSON/text bodies at 10 MB. The S8 phone has ~3.7 GB
+# RAM, so reading a multi-GB upload fully into memory would OOM it.
+MAX_VIDEO_UPLOAD_BYTES = 500 * 1024 * 1024
+MAX_TEXT_BODY_BYTES = 10 * 1024 * 1024
+
+# --- raw_en diagnostic dumps (H11) -------------------------------------------
+# OFF by default. Set RAW_EN_DUMP=1 in the environment to re-enable saving
+# raw pre-translation segments under data/raw_en/ (privacy-sensitive:
+# full video transcripts are kept on disk). The directory is also swept
+# by the periodic cleanup pass.
+RAW_EN_ENABLED = os.environ.get("RAW_EN_DUMP", "0") == "1"
+
 
 def _cleanup_job_files(job_id: str):
     """Remove all files associated with a job_id from uploads/ and outputs/."""
@@ -122,7 +136,7 @@ def _cleanup_old_files():
 def _do_cleanup_pass():
     """Single cleanup pass: remove old files and trim cache."""
     now = time.time()
-    for d in (UPLOADS_DIR, OUTPUTS_DIR, DOC_INPUTS_DIR, DOC_OUTPUTS_DIR):
+    for d in (UPLOADS_DIR, OUTPUTS_DIR, DOC_INPUTS_DIR, DOC_OUTPUTS_DIR, RAW_EN_DIR):
         if not d.exists():
             continue
         for f in d.iterdir():
@@ -479,20 +493,20 @@ def _translate_all(text: str, src: str, tgt: str) -> str:
     if _deepl_api_key():
         try:
             return _translate_deepl(text, src, tgt)
-        except Exception:
-            pass
+        except Exception as e:  # noqa: BLE001
+            LOG_BUFFER.append(f"{datetime_now()} translate deepl failed: {str(e)[:120]}")
     try:
         return _translate_relay(text, src, tgt)
-    except Exception:
-        pass
+    except Exception as e:  # noqa: BLE001
+        LOG_BUFFER.append(f"{datetime_now()} translate relay failed: {str(e)[:120]}")
     try:
         return _translate_raw(text, src, tgt)
-    except Exception:
-        pass
+    except Exception as e:  # noqa: BLE001
+        LOG_BUFFER.append(f"{datetime_now()} translate google failed: {str(e)[:120]}")
     try:
         return _translate_bing(text, src, tgt)
-    except Exception:
-        pass
+    except Exception as e:  # noqa: BLE001
+        LOG_BUFFER.append(f"{datetime_now()} translate bing failed: {str(e)[:120]}")
     return _translate_fallback(text, src, tgt)
 
 
@@ -695,7 +709,7 @@ def translate_segments(segments: list, src: str, tgt: str, on_progress=None) -> 
 # ffmpeg burn
 # ---------------------------------------------------------------------------
 
-def burn_srt(video_path: Path, srt_text: str, target_lang: str, output_path: Path) -> Path:
+def burn_srt(video_path: Path, srt_text: str, target_lang: str, output_path: Path, job_id: str | None = None) -> Path:
     srt_path = UPLOADS_DIR / f"{output_path.stem}.srt"
     srt_path.write_text(srt_text, encoding="utf-8")
 
@@ -716,7 +730,19 @@ def burn_srt(video_path: Path, srt_text: str, target_lang: str, output_path: Pat
         str(output_path),
     ]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    _out, err = proc.communicate()
+    # C4: register the ffmpeg process so _cancel_job/_delete_job can kill it.
+    # Without this, cancelling only deleted the job record while ffmpeg kept
+    # burning in the background.
+    if job_id is not None:
+        with BURN_LOCK:
+            BURN_PROCS[job_id] = proc
+    try:
+        _out, err = proc.communicate()
+    finally:
+        if job_id is not None:
+            with BURN_LOCK:
+                if BURN_PROCS.get(job_id) is proc:
+                    BURN_PROCS.pop(job_id, None)
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg exit {proc.returncode}: {err[-1500:]}")
     output_path.chmod(0o644)
@@ -851,6 +877,9 @@ class Handler(BaseHTTPRequestHandler):
     def _read_json(self):
         try:
             length = int(self.headers.get("Content-Length") or 0)
+            if length > MAX_TEXT_BODY_BYTES:  # C5: early size limit
+                LOG_BUFFER.append(f"{datetime_now()} reject json body too large: {length} bytes")
+                return None
             return json.loads(self.rfile.read(length))
         except Exception:  # noqa: BLE001
             return None
@@ -862,6 +891,9 @@ class Handler(BaseHTTPRequestHandler):
             return None
         boundary = m.group(1).strip().strip('"')
         length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_VIDEO_UPLOAD_BYTES:  # C5: early size limit
+            LOG_BUFFER.append(f"{datetime_now()} reject multipart body too large: {length} bytes")
+            return None
         raw = self.rfile.read(length)
         msg = BytesParser(policy=policy.default).parsebytes(
             b"Content-Type: multipart/form-data; boundary=" + boundary.encode() + b"\r\n\r\n" + raw
@@ -931,6 +963,7 @@ class Handler(BaseHTTPRequestHandler):
         sensitive = (path == "/" or path == "/dashboard" or path == "/logs"
                      or path == "/jobs" or path == "/doc-jobs" or path == "/relay"
                      or path == "/events" or path == "/deepl-status"
+                     or path == "/tunnel-url"
                      or path.startswith("/doc-outputs/") or path.startswith("/outputs/"))
         if sensitive and not self._authorized():
             return self._forbidden_response()
@@ -1017,6 +1050,17 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(404, {"error": "not found"})
 
     def do_POST(self):
+        path = urllib.parse.urlparse(self.path).path
+        # C5: reject oversized bodies BEFORE reading them. The auth-failure
+        # branch below drains the body, so checking here first is what makes
+        # the rejection early instead of slurping a multi-GB body into RAM.
+        try:
+            _clen = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            _clen = 0
+        _limit = MAX_VIDEO_UPLOAD_BYTES if path in ("/burn", "/translate-novel", "/translate-manga") else MAX_TEXT_BODY_BYTES
+        if _clen > _limit:
+            return self._json(413, {"error": "request too large", "limit_bytes": _limit})
         if not self._authorized():
             try:
                 ln = int(self.headers.get("Content-Length", "0") or "0")
@@ -1025,7 +1069,6 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
             return self._forbidden_response()
-        path = urllib.parse.urlparse(self.path).path
         if path == "/translate-batch":
             return self._translate_batch()
         if path == "/set-relay":
@@ -1062,7 +1105,14 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/doc-delete":
             return self._doc_delete()
         if path == "/upload":
-            return self._json(200, {"jobs": [], "note": "upload pipeline not available on this server; use on-device transcription"})
+            # C3: the old 200 + empty jobs list was a false success. The
+            # upload pipeline is NOT implemented on this (s8) server; the
+            # working flow is on-device transcription, then
+            # POST /translate-batch, then POST /burn.
+            return self._json(501, {
+                "error": "upload pipeline not implemented on this server",
+                "detail": "use on-device transcription, then POST /translate-batch and POST /burn",
+            })
         return self._json(404, {"error": "not found"})
 
     def _translate_batch(self):
@@ -1076,10 +1126,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "no segments"})
         if not _acquire_translate_token():
             return self._json(429, {"error": "rate limited, try again shortly"})
-        # TEMP diagnostic: dump the raw (pre-translation) segments whisper produced
-        raw_path = RAW_EN_DIR / f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{target_lang}.json"
-        raw_path.write_text(json.dumps(segments, ensure_ascii=False, indent=1), encoding="utf-8")
-        self.log_message("RAW-EN %d segments %s src=%s", len(segments), raw_path.name, source_lang)
+        # H11: raw-segment dumps are OFF by default (RAW_EN_DUMP=1 to enable).
+        # They store full video transcripts on the server disk.
+        if RAW_EN_ENABLED:
+            raw_path = RAW_EN_DIR / f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{target_lang}.json"
+            raw_path.write_text(json.dumps(segments, ensure_ascii=False, indent=1), encoding="utf-8")
+            self.log_message("RAW-EN %d segments %s src=%s", len(segments), raw_path.name, source_lang)
         try:
             translated = translate_segments(segments, source_lang, target_lang)
             STATS["translations"] += 1
@@ -1130,7 +1182,7 @@ class Handler(BaseHTTPRequestHandler):
 
         def worker():
             try:
-                burn_srt(video_path, srt_text, target_lang, output_path)
+                burn_srt(video_path, srt_text, target_lang, output_path, job_id=job_id)
                 with BURN_LOCK:
                     job = BURN_JOBS.get(job_id)
                     if job and job.get("status") != "canceled":

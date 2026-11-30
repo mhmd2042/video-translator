@@ -29,12 +29,8 @@ class _SetupScreenState extends ConsumerState<SetupScreen> {
     var url = _controller.text.trim();
     url = url.replaceAll(RegExp(r'/$'), '');
     if (url.isNotEmpty && !url.startsWith('http')) url = 'http://$url';
-    final uri = Uri.tryParse(url);
-    if (uri != null &&
-        uri.scheme == 'https' &&
-        RegExp(r'^\d{1,3}(\.\d{1,3}){3}$').hasMatch(uri.host)) {
-      url = url.replaceFirst('https://', 'http://');
-    }
+    // C6: an explicit https:// scheme is NEVER downgraded to http://.
+    // (A bare host with no scheme still gets http:// as the default.)
     _controller.text = url;
   }
 
@@ -99,7 +95,7 @@ class _SetupScreenState extends ConsumerState<SetupScreen> {
                 textAlign: TextAlign.center,
                 textDirection: TextDirection.ltr,
                 decoration: const InputDecoration(
-                  hintText: 'http://192.168.1.15:8080',
+                  hintText: 'http://<ip>:8001',
                   prefixIcon: Icon(Icons.dns, size: 20),
                 ),
                 onChanged: (_) => setState(() {

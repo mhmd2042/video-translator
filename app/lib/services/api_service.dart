@@ -41,6 +41,13 @@ class ApiService {
   String? get configuredAuthToken => _authToken;
 
   /// Persists the access token and applies it to subsequent requests.
+  ///
+  /// TODO(C7): the token is currently stored in SharedPreferences (plain
+  /// text on disk, readable from backups / a rooted device). Move it to
+  /// flutter_secure_storage: first add the package to pubspec.yaml (it is
+  /// NOT a dependency yet), then store/read the token there and migrate
+  /// the value saved here on first launch. Do NOT add the import until the
+  /// dependency exists, or the build will break.
   Future<void> setAuthToken(String token) async {
     final t = token.trim();
     _authToken = t.isEmpty ? null : t;
@@ -299,6 +306,12 @@ class ApiService {
         .toList();
   }
 
+  // C3: uploadVideos is DISABLED. The s8 server's POST /upload now
+  // answers 501 (not implemented) instead of a false-success empty
+  // jobs list, and the working flow is on-device transcription, then
+  // translate-batch, then burn. The old implementation is kept below,
+  // commented out, for reference if a real upload pipeline is built.
+  /*
   Future<List<VideoJob>> uploadVideos({
     required List<File> files,
     required String sourceLang,
@@ -311,7 +324,6 @@ class ApiService {
       ..fields['source_lang'] = sourceLang
       ..fields['target_lang'] = targetLang
       ..fields['quality'] = quality;
-
     for (final f in files) {
       req.files.add(
         await http.MultipartFile.fromPath(
@@ -321,7 +333,6 @@ class ApiService {
         ),
       );
     }
-
     final streamed = await req.send().timeout(const Duration(seconds: 300));
     final res = await http.Response.fromStream(streamed);
     if (res.statusCode != 200) {
@@ -333,6 +344,7 @@ class ApiService {
         .map((j) => VideoJob.fromJson(j as Map<String, dynamic>))
         .toList();
   }
+  */
 
   Future<Uint8List> downloadVideo(String url) async {
     final res = await http

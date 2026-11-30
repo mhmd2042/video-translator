@@ -7,6 +7,11 @@ import 'package:http/http.dart' as http;
 /// requests here; this relay calls Google Translate over the phone's own
 /// network (e.g. mobile LTE), which keeps working when the household's public
 /// IP is rate-limited by translation providers.
+///
+/// C2: OFF by default (no auto-start from HomeScreen) and loopback-only.
+/// It used to bind 0.0.0.0:8899 with no authentication and expose /debug,
+/// so any device on the same Wi-Fi could use the phone as a free
+/// translator and read translated text from the debug log.
 class RelayServer {
   RelayServer._();
 
@@ -73,7 +78,8 @@ class RelayServer {
 
   Future<void> start() async {
     if (_server != null) return;
-    _server = await HttpServer.bind(InternetAddress.anyIPv4, 8899);
+    // C2: loopback only - never expose the relay on the LAN/Wi-Fi.
+    _server = await HttpServer.bind(InternetAddress.loopbackIPv4, 8899);
     _server!.listen(_handle, onError: (_) {});
   }
 
@@ -109,12 +115,10 @@ class RelayServer {
         ..headers.contentType = ContentType.json
         ..write(jsonEncode({'ok': true, 'port': port}));
       req.response.close();
-    } else if (req.method == 'GET' && path == '/debug') {
-      req.response
-        ..headers.contentType = ContentType.json
-        ..write(jsonEncode({'lines': _debugLog}));
-      req.response.close();
     } else {
+      // C2: the old GET /debug route (which exposed translated text from
+      // the in-memory log to anyone on the network) has been removed.
+      // The log is still printed to the console via _log().
       req.response.statusCode = 404;
       req.response.write('not found');
       req.response.close();
