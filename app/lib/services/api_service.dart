@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../config/server_config.dart';
 import '../models/video_job.dart';
@@ -29,6 +30,7 @@ class ApiService {
   static const _tokenStorageKey = 'auth_token';
   static const _discoveryStorageKey = 'server_discovery_url';
   String? _authToken;
+  static const _secureStorage = FlutterSecureStorage();
 
   /// The shared access token, loaded from SharedPreferences at init.
   /// Configured by the operator through the server dialog; never compiled
@@ -40,23 +42,22 @@ class ApiService {
   /// The currently configured access token (or null if none set yet).
   String? get configuredAuthToken => _authToken;
 
-  /// Persists the access token and applies it to subsequent requests.
-  ///
-  /// TODO(C7): the token is currently stored in SharedPreferences (plain
-  /// text on disk, readable from backups / a rooted device). Move it to
-  /// flutter_secure_storage: first add the package to pubspec.yaml (it is
-  /// NOT a dependency yet), then store/read the token there and migrate
-  /// the value saved here on first launch. Do NOT add the import until the
-  /// dependency exists, or the build will break.
+  /// Persists the access token in encrypted storage
+  /// (flutter_secure_storage) and applies it to subsequent requests.
+  /// Any legacy plain-text copy in SharedPreferences is removed.
+  /// The token is never compiled into the binary and never sent in a
+  /// URL — header only.
   Future<void> setAuthToken(String token) async {
     final t = token.trim();
     _authToken = t.isEmpty ? null : t;
-    final prefs = await SharedPreferences.getInstance();
     if (_authToken == null) {
-      await prefs.remove(_tokenStorageKey);
+      await _secureStorage.delete(key: _tokenStorageKey);
     } else {
-      await prefs.setString(_tokenStorageKey, _authToken!);
+      await _secureStorage.write(key: _tokenStorageKey, value: _authToken!);
     }
+    // Drop the legacy plain-text copy, if any.
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_tokenStorageKey);
   }
 
   static const fallbackLanguages = <String, String>{
@@ -89,8 +90,18 @@ class ApiService {
   Future<void> _initialize() async {
     final saved = await loadBaseUrl();
     baseUrl = saved;
-    final prefs = await SharedPreferences.getInstance();
-    _authToken = prefs.getString(_tokenStorageKey);
+    // Token lives in encrypted storage; migrate a legacy plain-text
+    // copy from SharedPreferences once, then delete it there.
+    _authToken = await _secureStorage.read(key: _tokenStorageKey);
+    if (_authToken == null) {
+      final prefs = await SharedPreferences.getInstance();
+      final legacy = prefs.getString(_tokenStorageKey);
+      if (legacy != null && legacy.isNotEmpty) {
+        _authToken = legacy;
+        await _secureStorage.write(key: _tokenStorageKey, value: legacy);
+        await prefs.remove(_tokenStorageKey);
+      }
+    }
     if (saved.isNotEmpty) {
       final ok = await checkHealth();
       if (!ok) {
@@ -287,8 +298,13 @@ class ApiService {
   Future<Map<String, String>> fetchLanguages() async {
     await ensureInitialized();
     final res = await http
-        .get(Uri.parse('$baseUrl/languages'))
+        .get(Uri.parse('$baseUrl/languages'), headers: authHeaders)
         .timeout(const Duration(seconds: 10));
+    if (res.statusCode == 401) {
+      throw Exception(
+        'غير مصرّح (401): تحقق من مفتاح الوصول في إعدادات الخادم',
+      );
+    }
     if (res.statusCode != 200) throw Exception('Failed to load languages');
     final decoded = jsonDecode(res.body) as Map<String, dynamic>;
     return decoded.map((k, v) => MapEntry(k, v.toString()));
@@ -299,6 +315,11 @@ class ApiService {
     final res = await http
         .get(Uri.parse('$baseUrl/jobs'), headers: authHeaders)
         .timeout(const Duration(seconds: 10));
+    if (res.statusCode == 401) {
+      throw Exception(
+        'غير مصرّح (401): تحقق من مفتاح الوصول في إعدادات الخادم',
+      );
+    }
     if (res.statusCode != 200) throw Exception('Failed to load jobs');
     final list = jsonDecode(res.body) as List;
     return list
@@ -370,6 +391,11 @@ class ApiService {
           }),
         )
         .timeout(const Duration(seconds: 120));
+    if (res.statusCode == 401) {
+      throw Exception(
+        'غير مصرّح (401): تحقق من مفتاح الوصول في إعدادات الخادم',
+      );
+    }
     if (res.statusCode != 200) {
       throw Exception('Translation failed: ${res.statusCode}');
     }
@@ -518,9 +544,15 @@ class ApiService {
   }
 
   Future<Map<String, dynamic>> fetchRelay() async {
+    await ensureInitialized();
     final res = await http
-        .get(Uri.parse('$baseUrl/relay'))
+        .get(Uri.parse('$baseUrl/relay'), headers: authHeaders)
         .timeout(const Duration(seconds: 5));
+    if (res.statusCode == 401) {
+      throw Exception(
+        'غير مصرّح (401): تحقق من مفتاح الوصول في إعدادات الخادم',
+      );
+    }
     if (res.statusCode != 200) throw Exception('Failed to load relay info');
     return jsonDecode(res.body) as Map<String, dynamic>;
   }

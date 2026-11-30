@@ -114,3 +114,9 @@ MIT — استخدمه وتعلّم منه وطوّره какما تحب.
 ويُحتفظ به للمرجع فقط.
 التدفق العامل هو: تفريغ على الجهاز ← `POST /translate-batch` ← `POST /burn`.
 مسار `POST /upload` في سيرفر `s8` غير منفذ ويعيد `501`.
+
+## نسخة التجربة (debug)
+نسخة التجربة تبنى بامر flutter build apk --debug وتوقع بمفاتيح debug
+المضمنة في app/android/app/build.gradle.kts - هذا مقصود للتجربة
+المباشرة على جهاز واحد فقط. لنشر المتجر يلزم keystore خاص وربطه عبر
+ملف key.properties (مستثنى في .gitignore) قبل اي بناء release.

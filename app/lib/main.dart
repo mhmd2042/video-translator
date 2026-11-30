@@ -47,7 +47,8 @@ class _ServerGate extends ConsumerWidget {
         ),
       ),
       error: (_, _) => const SetupScreen(),
-      data: (_) => const HomeScreen(),
+      data: (configured) =>
+          configured ? const HomeScreen() : const SetupScreen(),
     );
   }
 }
