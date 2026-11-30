@@ -500,11 +500,11 @@ def _wrap_ltr(text, font, draw, max_w):
 
 def _wrap_rtl(text, font, draw, max_w):
     lines, cur = [], ""
-    for ch in text:
-        trial = cur + ch
+    for w in text.split(" "):
+        trial = (cur + " " + w).strip()
         if draw.textlength(trial, font=font, direction="rtl") > max_w and cur:
             lines.append(cur)
-            cur = ch
+            cur = w
         else:
             cur = trial
     if cur:

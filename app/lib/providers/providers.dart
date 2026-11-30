@@ -6,6 +6,10 @@ import '../models/video_job.dart';
 import '../models/doc_job.dart';
 import '../services/api_service.dart';
 
+/// Sentinel used to distinguish "keep existing error" from "clear error"
+/// when copying [VideoJobsState].
+const _clearError = Object();
+
 /// Ensures [ApiService] is initialized (loads saved URL + health check)
 /// before any other provider uses it.
 final apiServiceProvider = Provider<ApiService>((ref) {
@@ -17,13 +21,24 @@ final apiServiceProvider = Provider<ApiService>((ref) {
 
 /// Exposes the current [ConnectionStatus] from [ApiService].
 /// UI providers can `watch(connectionProvider)` for reactive status.
-final connectionProvider = Provider<ConnectionStatus>((ref) {
+final connectionProvider = StreamProvider<ConnectionStatus>((ref) async* {
   final api = ref.watch(apiServiceProvider);
-  return api.connectionStatus;
+  await api.ensureInitialized();
+  // Emit current status immediately
+  yield api.connectionStatus;
+  // Stream future status changes
+  yield* api.connectionStream;
+});
+
+/// Whether the app has a configured server address.
+/// Used by [main.dart] to decide: show setup screen or home screen.
+final serverReadyProvider = FutureProvider<bool>((ref) async {
+  return ApiService.hasConfiguredServer();
 });
 
 final languagesProvider = FutureProvider<Map<String, String>>((ref) async {
   final api = ref.watch(apiServiceProvider);
+  await api.ensureInitialized();
   try {
     final langs = await api.fetchLanguages();
     if (langs.isEmpty) return ApiService.fallbackLanguages;
@@ -36,22 +51,26 @@ final languagesProvider = FutureProvider<Map<String, String>>((ref) async {
 class VideoJobsState {
   final List<VideoJob> jobs;
   final bool loading;
+  final String? error;
   final Map<String, int> downloadCounts;
 
   const VideoJobsState({
     this.jobs = const [],
     this.loading = true,
+    this.error,
     this.downloadCounts = const {},
   });
 
   VideoJobsState copyWith({
     List<VideoJob>? jobs,
     bool? loading,
+    Object? error = _clearError,
     Map<String, int>? downloadCounts,
   }) {
     return VideoJobsState(
       jobs: jobs ?? this.jobs,
       loading: loading ?? this.loading,
+      error: identical(error, _clearError) ? this.error : error as String?,
       downloadCounts: downloadCounts ?? this.downloadCounts,
     );
   }
@@ -63,15 +82,29 @@ class VideoJobsState {
 
 class VideoJobsNotifier extends StateNotifier<VideoJobsState> {
   final ApiService _api;
-  Timer? _pollTimer;
+  StreamSubscription<ConnectionStatus>? _connSub;
+  ConnectionStatus _lastConn = ConnectionStatus.connecting;
 
   VideoJobsNotifier(this._api) : super(const VideoJobsState()) {
     _init();
   }
 
   Future<void> _init() async {
+    await _api.ensureInitialized();
     await loadJobs();
+    _api.connectPoll(onUpdate: _handleUpdate);
     _api.connect(onUpdate: _handleUpdate);
+    _connSub = _api.connectionStream.listen(_onConnectionChanged);
+  }
+
+  /// Refreshes the job list when connectivity is (re)established, so the
+  /// list can recover after a temporary server/network failure.
+  void _onConnectionChanged(ConnectionStatus status) {
+    final recovered =
+        status == ConnectionStatus.connected &&
+        _lastConn != ConnectionStatus.connected;
+    _lastConn = status;
+    if (recovered) loadJobs();
   }
 
   void _handleUpdate(List<VideoJob> updates) {
@@ -85,15 +118,15 @@ class VideoJobsNotifier extends StateNotifier<VideoJobsState> {
       }
     }
     current.sort((a, b) => b.createdAt.compareTo(a.createdAt));
-    state = state.copyWith(jobs: current, loading: false);
+    state = state.copyWith(jobs: current, loading: false, error: null);
   }
 
   Future<void> loadJobs() async {
     try {
       final jobs = await _api.fetchJobs();
-      state = state.copyWith(jobs: jobs, loading: false);
+      state = state.copyWith(jobs: jobs, loading: false, error: null);
     } catch (_) {
-      state = state.copyWith(loading: false);
+      state = state.copyWith(loading: false, error: 'تعذر تحميل قائمة المهام');
     }
   }
 
@@ -143,7 +176,7 @@ class VideoJobsNotifier extends StateNotifier<VideoJobsState> {
 
   @override
   void dispose() {
-    _pollTimer?.cancel();
+    _connSub?.cancel();
     _api.disconnect();
     super.dispose();
   }

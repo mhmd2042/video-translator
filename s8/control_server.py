@@ -1,10 +1,12 @@
 #!/data/data/com.termux/files/usr/bin/python3
 """Server control panel with big start/stop buttons (Arabic UI).
 Runs on port 8002, always alive. Controls s8_server.py (port 8001)."""
+import hmac
 import html
 import json
 import os
 import re
+import secrets
 import signal
 import subprocess
 import sys
@@ -16,7 +18,26 @@ from pathlib import Path
 
 PORT = 8002
 HOME = Path("/data/data/com.termux/files/home")
-TOKEN = "736008665mhmd"
+
+
+def _resolve_auth_token() -> str:
+    """Shared with s8_server.py: token.txt (server home dir) wins, then the
+    AUTH_TOKEN env var. No token embedded in source. Empty == fail-closed."""
+    token = os.environ.get("AUTH_TOKEN", "")
+    try:
+        token_file = HOME / "token.txt"
+        if token_file.exists():
+            disk_token = token_file.read_text().strip()
+            if disk_token:
+                token = disk_token
+    except OSError:
+        pass
+    return token
+
+
+TOKEN = _resolve_auth_token()
+# Random per-process session id; the raw token is NEVER placed in a cookie.
+SESSION = secrets.token_urlsafe(32)
 START_TS = time.time()
 
 LOG_TAIL = 25
@@ -74,7 +95,11 @@ def _server_uptime():
 def _relay_info():
     try:
         import urllib.request
-        with urllib.request.urlopen("http://127.0.0.1:8001/relay", timeout=4) as r:
+        req = urllib.request.Request(
+            "http://127.0.0.1:8001/relay",
+            headers={"X-Auth-Token": TOKEN},
+        )
+        with urllib.request.urlopen(req, timeout=4) as r:
             return json.loads(r.read().decode("utf-8"))
     except Exception:
         return None
@@ -126,7 +151,9 @@ class Handler(BaseHTTPRequestHandler):
         cookie = self.headers.get("Cookie") or ""
         hdr = self.headers.get("X-Auth-Token") or ""
         m = re.search(r"auth=([^;]+)", cookie)
-        return hdr == TOKEN or (m is not None and m.group(1) == TOKEN)
+        return (TOKEN != "" and hmac.compare_digest(hdr, TOKEN)) or (
+            m is not None and hmac.compare_digest(m.group(1), SESSION)
+        )
 
     def _json(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -162,10 +189,11 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length") or 0)
             body = self.rfile.read(length).decode("utf-8", "replace")
             data = dict(urllib.parse.parse_qsl(body))
-            if data.get("token") == TOKEN:
+            if TOKEN != "" and hmac.compare_digest(data.get("token", ""), TOKEN):
                 self.send_response(302)
                 self.send_header("Location", "/")
-                self.send_header("Set-Cookie", f"auth={TOKEN}; Path=/; HttpOnly")
+                # Session cookie: never the raw token.
+                self.send_header("Set-Cookie", f"auth={SESSION}; Path=/; HttpOnly")
                 self.end_headers()
                 return
             return self._send_html(_LOGIN_PAGE.replace("{{msg}}", "مفتاح خاطئ"))
@@ -239,7 +267,7 @@ pre{background:#0b0b11;border:1px solid #222;border-radius:10px;padding:10px;fon
 .tag.on{background:#14351f;color:#43d17b}.tag.off{background:#3a1416;color:#e53935}
 </style></head><body><div class="wrap">
 <h1>لوحة تحكم السيرفر</h1>
-<div class="sub">ترجمة الفيديو والمستندات · <span id="ptime"></span></div>
+<div class="sub">S8 · ترجمة الفيديو والمستندات · <span id="ptime"></span></div>
 
 <div class="row">
 <button class="btn btn-start" onclick="act('start')">▶ تشغيل</button>

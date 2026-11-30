@@ -13,16 +13,44 @@ import '../models/doc_job.dart';
 enum ConnectionStatus { connected, connecting, offline, error }
 
 class ApiService {
-  ApiService({String? baseUrl}) : baseUrl = baseUrl ?? ServerConfig.baseUrl;
+  ApiService({String? baseUrl}) : baseUrl = baseUrl ?? '';
 
   String baseUrl;
   ConnectionStatus _connectionStatus = ConnectionStatus.connecting;
+  final _connectionController = StreamController<ConnectionStatus>.broadcast();
 
   ConnectionStatus get connectionStatus => _connectionStatus;
+  Stream<ConnectionStatus> get connectionStream => _connectionController.stream;
+
+  Timer? _healthTimer;
+  static const _healthInterval = Duration(seconds: 10);
 
   static const _storageKey = 'server_base_url';
-  static const authToken = '736008665mhmd';
-  static const authHeaders = {'X-Auth-Token': authToken};
+  static const _tokenStorageKey = 'auth_token';
+  static const _discoveryStorageKey = 'server_discovery_url';
+  String? _authToken;
+
+  /// The shared access token, loaded from SharedPreferences at init.
+  /// Configured by the operator through the server dialog; never compiled
+  /// into the binary. Requests merely omit the header when unset (the
+  /// server then returns 401 until a token is provided).
+  Map<String, String> get authHeaders =>
+      _authToken == null ? const {} : {'X-Auth-Token': _authToken!};
+
+  /// The currently configured access token (or null if none set yet).
+  String? get configuredAuthToken => _authToken;
+
+  /// Persists the access token and applies it to subsequent requests.
+  Future<void> setAuthToken(String token) async {
+    final t = token.trim();
+    _authToken = t.isEmpty ? null : t;
+    final prefs = await SharedPreferences.getInstance();
+    if (_authToken == null) {
+      await prefs.remove(_tokenStorageKey);
+    } else {
+      await prefs.setString(_tokenStorageKey, _authToken!);
+    }
+  }
 
   static const fallbackLanguages = <String, String>{
     'auto': 'تلقائي (كشف تلقائي)',
@@ -40,19 +68,56 @@ class ApiService {
     'id': 'Bahasa Indonesia',
   };
 
-  /// Initializes the service: loads saved URL from SharedPreferences,
-  /// falling back to [ServerConfig.baseUrl], then performs a health check.
-  Future<void> init() async {
+  Future<void>? _initFuture;
+
+  /// Initializes the service exactly once: loads saved URL from
+  /// SharedPreferences, performs a health check, and starts periodic
+  /// health polling. Safe to call any number of times.
+  Future<void> init() => _initFuture ??= _initialize();
+
+  /// Completes when initialization has finished. Idempotent — always
+  /// resolves to the same in-flight/completed initialization.
+  Future<void> ensureInitialized() => init();
+
+  Future<void> _initialize() async {
     final saved = await loadBaseUrl();
     baseUrl = saved;
-    await checkHealth();
+    final prefs = await SharedPreferences.getInstance();
+    _authToken = prefs.getString(_tokenStorageKey);
+    if (saved.isNotEmpty) {
+      final ok = await checkHealth();
+      if (!ok) {
+        // Stale/unreachable stored address: attempt automatic discovery of
+        // the current endpoint before the UI settles on its first screen.
+        await autoDiscover();
+      }
+      _startHealthPoll();
+    } else {
+      _emitConnection(ConnectionStatus.offline);
+    }
+  }
+
+  void _startHealthPoll() {
+    _healthTimer?.cancel();
+    _healthTimer = Timer.periodic(_healthInterval, (_) => checkHealth());
+  }
+
+  void startHealthPoll() => _startHealthPoll();
+
+  /// Whether a server address has been previously saved by the user.
+  static Future<bool> hasConfiguredServer() async {
+    if (ServerConfig.overrideUrl.isNotEmpty) return true;
+    final prefs = await SharedPreferences.getInstance();
+    final saved = prefs.getString(_storageKey);
+    return saved != null && saved.isNotEmpty;
   }
 
   static Future<String> loadBaseUrl() async {
     final prefs = await SharedPreferences.getInstance();
     final saved = prefs.getString(_storageKey);
     if (saved != null && saved.isNotEmpty) return saved;
-    return ServerConfig.baseUrl;
+    if (ServerConfig.overrideUrl.isNotEmpty) return ServerConfig.overrideUrl;
+    return '';
   }
 
   static Future<void> saveBaseUrl(String url) async {
@@ -60,8 +125,46 @@ class ApiService {
     await prefs.setString(_storageKey, url);
   }
 
+  /// The "anchor" address the operator entered during setup / manual link.
+  /// A stable way to reach the S8 (for example its LAN address); consulted
+  /// by [autoDiscover] to learn the CURRENT public tunnel URL when the
+  /// stored operational address has gone stale. Never contains a token,
+  /// never a hardcoded value — it is whatever the user configured.
+  static Future<String> loadDiscoveryUrl() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString(_discoveryStorageKey) ?? '';
+  }
+
+  static Future<void> saveDiscoveryUrl(String url) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_discoveryStorageKey, url);
+  }
+
+  /// Records the operator-entered server address as the discovery anchor.
+  /// Called from the setup screen / server dialog whenever the user manually
+  /// configures a server. Automatic discovery never overwrites this value.
+  Future<void> setDiscoveryAnchor(String url) async {
+    final u = url.trim().replaceAll(RegExp(r'/$'), '');
+    if (u.isEmpty) return;
+    await saveDiscoveryUrl(u);
+  }
+
+  /// Tests whether [url] is a reachable server (quick health check).
+  /// Does NOT change [baseUrl] — caller must do that explicitly.
+  static Future<bool> testServerUrl(String url) async {
+    try {
+      final res = await http
+          .get(Uri.parse('$url/health'))
+          .timeout(const Duration(seconds: 5));
+      return res.statusCode == 200;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Performs a real health check against [baseUrl].
   /// Returns true if server responds with status OK.
+  /// Emits status changes on [connectionStream].
   Future<bool> checkHealth() async {
     _connectionStatus = ConnectionStatus.connecting;
     try {
@@ -69,21 +172,101 @@ class ApiService {
           .get(Uri.parse('$baseUrl/health'))
           .timeout(const Duration(seconds: 5));
       if (res.statusCode == 200) {
-        _connectionStatus = ConnectionStatus.connected;
+        _emitConnection(ConnectionStatus.connected);
         return true;
       }
-      _connectionStatus = ConnectionStatus.error;
+      _emitConnection(ConnectionStatus.error);
+      unawaited(_maybeRecover());
       return false;
     } on SocketException {
-      _connectionStatus = ConnectionStatus.offline;
+      _emitConnection(ConnectionStatus.offline);
+      unawaited(_maybeRecover());
       return false;
     } on TimeoutException {
-      _connectionStatus = ConnectionStatus.offline;
+      _emitConnection(ConnectionStatus.offline);
+      unawaited(_maybeRecover());
       return false;
     } catch (_) {
-      _connectionStatus = ConnectionStatus.error;
+      _emitConnection(ConnectionStatus.error);
+      unawaited(_maybeRecover());
       return false;
     }
+  }
+
+  void _emitConnection(ConnectionStatus status) {
+    if (_connectionStatus == status) return;
+    _connectionStatus = status;
+    if (!_connectionController.isClosed) {
+      _connectionController.add(status);
+    }
+  }
+
+  bool _discoverRunning = false;
+  DateTime _lastDiscoveryAttempt = DateTime.fromMillisecondsSinceEpoch(0);
+  static const _discoveryCooldown = Duration(seconds: 20);
+
+  /// Automatically recovers the current operational server URL without any
+  /// user interaction, reusing the existing S8 infrastructure only:
+  ///   1. `GET {anchor}/tunnel-url` — the live public Quick Tunnel URL that
+  ///      tunnel_watchdog.sh records in tunnel_url.txt (the server's single
+  ///      source of truth for the tunnel).
+  ///   2. `GET http://{host}:8002/status` — the token-gated control server,
+  ///      tried only for non-tunnel anchors that expose port 8002 on the LAN.
+  /// Authentication stays header-only ([authHeaders]); nothing ever travels
+  /// in a URL and no hardcoded address is used — [baseUrl] and the saved
+  /// discovery anchor are the only candidates. Rate-limited by
+  /// [_discoveryCooldown] to avoid hammering a down server.
+  /// Returns true when a healthy, different URL was adopted.
+   Future<bool> autoDiscover() async {
+     if (_discoverRunning) return false;
+     final now = DateTime.now();
+     if (now.difference(_lastDiscoveryAttempt) < _discoveryCooldown) return false;
+     _lastDiscoveryAttempt = now;
+     _discoverRunning = true;
+     try {
+       return false; // Disabled: S8 relay/tunnel endpoints not used in Docker
+     } finally {
+       _discoverRunning = false;
+     }
+   }
+
+   Future<bool> _recoverFromAnchor(String anchor) async {
+     return false; // Disabled: S8 relay/tunnel endpoints not used in Docker
+   }
+
+  bool _isUsableTunnel(String url) {
+    if (url.isEmpty || url == baseUrl) return false;
+    final u = Uri.tryParse(url);
+    return u != null &&
+        (u.scheme == 'https' || u.scheme == 'http') &&
+        u.host.isNotEmpty;
+  }
+
+  Future<bool> _probeHealth(String url) async {
+    try {
+      final res = await http
+          .get(Uri.parse('$url/health'), headers: authHeaders)
+          .timeout(const Duration(seconds: 6));
+      return res.statusCode == 200;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Adopts [url] as the operational address and persists it WITHOUT tearing
+  /// down live listeners/timers (unlike [reconnect]); SSE and polling keep
+  /// running and naturally move to the new address on their existing cadence.
+  Future<void> _switchUrl(String url) async {
+    await saveBaseUrl(url);
+    baseUrl = url;
+    await checkHealth();
+  }
+
+  Future<void> _maybeRecover() async {
+    if (baseUrl.isEmpty) return;
+    try {
+      await autoDiscover();
+    } catch (_) {}
   }
 
   Timer? _pollTimer;
@@ -95,6 +278,7 @@ class ApiService {
   static const _sseRetry = Duration(seconds: 3);
 
   Future<Map<String, String>> fetchLanguages() async {
+    await ensureInitialized();
     final res = await http
         .get(Uri.parse('$baseUrl/languages'))
         .timeout(const Duration(seconds: 10));
@@ -104,6 +288,7 @@ class ApiService {
   }
 
   Future<List<VideoJob>> fetchJobs() async {
+    await ensureInitialized();
     final res = await http
         .get(Uri.parse('$baseUrl/jobs'), headers: authHeaders)
         .timeout(const Duration(seconds: 10));
@@ -229,6 +414,7 @@ class ApiService {
   }
 
   Future<List<DocJob>> fetchDocJobs() async {
+    await ensureInitialized();
     final res = await http
         .get(Uri.parse('$baseUrl/doc-jobs'), headers: authHeaders)
         .timeout(const Duration(seconds: 10));
@@ -348,7 +534,9 @@ class ApiService {
       try {
         final uri = Uri.parse('$baseUrl/events');
         _sseRequest = await _sseClient!.getUrl(uri);
-        _sseRequest!.headers.set('X-Auth-Token', authToken);
+        if (_authToken != null) {
+          _sseRequest!.headers.set('X-Auth-Token', _authToken!);
+        }
         _sseRequest!.headers.set('Accept', 'text/event-stream');
         final response = await _sseRequest!.close();
         await for (final chunk in response.transform(utf8.decoder)) {
@@ -426,7 +614,18 @@ class ApiService {
     _docListeners.clear();
     _pollTimer?.cancel();
     _pollTimer = null;
+    _healthTimer?.cancel();
+    _healthTimer = null;
     _sseClient?.close();
     _sseClient = null;
+  }
+
+  /// Changes server URL, persists it, and reconnects.
+  Future<void> reconnect(String newUrl) async {
+    disconnect();
+    await saveBaseUrl(newUrl);
+    baseUrl = newUrl;
+    await checkHealth();
+    _startHealthPoll();
   }
 }

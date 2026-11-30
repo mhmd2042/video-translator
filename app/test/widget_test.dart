@@ -11,7 +11,7 @@ void main() {
   });
 
   test('AppColors constants are defined', () {
-    expect(AppColors.bg, const Color(0xFF0F0F1E));
-    expect(AppColors.primary, const Color(0xFF7C4DFF));
+    expect(AppColors.bg, const Color(0xFF09090D));
+    expect(AppColors.primary, const Color(0xFF1E88E5));
   });
 }

@@ -187,7 +187,7 @@ def _get_translator(src: str, tgt: str):
                     to_install.append(by_pair[("en", tgt)])
 
             for pkg in to_install:
-                path = pkg.download()
+                path = pkg.download(timeout=30)
                 package.install_from_path(path)
 
             installed = {p.code: p for p in translate.get_installed_languages()}
@@ -418,31 +418,14 @@ def burn_subtitles(
             _out, _err = proc.communicate()
             raise subprocess.CalledProcessError(proc.returncode, cmd, _out, _err)
 
-    # Try hardware encode first (much faster on weak CPUs with AMD VCE / Intel QSV)
-    if VAAPI_DEVICE and Path(VAAPI_DEVICE).exists():
-        try:
-            _run([
-                FFMPEG, "-y",
-                "-hwaccel", "vaapi",
-                "-hwaccel_device", VAAPI_DEVICE,
-                "-i", video_abs,
-                "-vf", vf,
-                "-c:v", "h264_vaapi", "-preset", "fast",
-                "-c:a", "copy",
-                out_abs,
-            ])
-            logger.info("Burned subtitles using VAAPI hardware encoder.")
-            return
-        except subprocess.CalledProcessError as e:
-            logger.warning("VAAPI burn failed (%s), falling back to software x264", e)
-
+    # VAAPI disabled — Intel drivers not available in container. Use software x264 directly.
     vf_sw = f"subtitles='{escaped}'{fontsdir}:force_style='{_subtitle_style(target_lang)}'"
     _run([
-        FFMPEG, "-y", "-i", video_abs,
+        FFMPEG, "-y", "-threads", "2", "-i", video_abs,
         "-vf", vf_sw,
         "-map", "0:v:0", "-map", "0:a:0?",
         "-c:a", "copy",
-        "-c:v", "libx264", "-preset", "faster", "-crf", "23",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
         "-c:s", "mov_text",
         out_abs,
     ])

@@ -39,6 +39,7 @@ Thumbs.db
 # --- Logs / secrets ---
 *.log
 .env
+token.txt
 
 # Android build outputs
 app/android/build/

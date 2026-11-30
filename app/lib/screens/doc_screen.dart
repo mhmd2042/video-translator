@@ -7,23 +7,24 @@ import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/doc_job.dart';
+import '../providers/providers.dart';
 import '../services/api_service.dart';
 import '../theme.dart';
 import '../widgets/doc_job_card.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/language_picker.dart';
 
-class DocScreen extends StatefulWidget {
+class DocScreen extends ConsumerStatefulWidget {
   const DocScreen({super.key});
 
   @override
-  State<DocScreen> createState() => _DocScreenState();
+  ConsumerState<DocScreen> createState() => _DocScreenState();
 }
 
-class _DocScreenState extends State<DocScreen> {
-  final ApiService _api = ApiService();
+class _DocScreenState extends ConsumerState<DocScreen> {
   static const _ocrLangs = {
     'en',
     'ja',
@@ -49,6 +50,10 @@ class _DocScreenState extends State<DocScreen> {
   bool _submitting = false;
   Timer? _pollTimer;
 
+  /// The centrally-managed [ApiService] singleton (initialized once at app
+  /// startup, with its own health polling + SSE/poll subscriptions).
+  ApiService get _api => ref.read(apiServiceProvider);
+
   @override
   void initState() {
     super.initState();
@@ -56,7 +61,7 @@ class _DocScreenState extends State<DocScreen> {
   }
 
   Future<void> _init() async {
-    await _api.init();
+    await _api.ensureInitialized();
     await _loadLanguages();
     await _refresh();
     _pollTimer = Timer.periodic(const Duration(seconds: 2), (_) => _refresh());
@@ -166,7 +171,7 @@ class _DocScreenState extends State<DocScreen> {
     try {
       res = await client.get(
         Uri.parse('${_api.baseUrl}$outUrl'),
-        headers: const {'X-Auth-Token': ApiService.authToken},
+        headers: _api.authHeaders,
       );
     } finally {
       client.close();

@@ -2,7 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'providers/providers.dart';
 import 'screens/home_screen.dart';
+import 'screens/setup_screen.dart';
 import 'theme.dart';
 
 void main() {
@@ -25,7 +27,27 @@ class VideoTranslatorApp extends StatelessWidget {
         GlobalWidgetsLocalizations.delegate,
         GlobalCupertinoLocalizations.delegate,
       ],
-      home: const HomeScreen(),
+      home: const _ServerGate(),
+    );
+  }
+}
+
+/// Decides whether to show [SetupScreen] or [HomeScreen] based on whether
+/// a server address has been previously configured.
+class _ServerGate extends ConsumerWidget {
+  const _ServerGate();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final ready = ref.watch(serverReadyProvider);
+    return ready.when(
+      loading: () => const Scaffold(
+        body: Center(
+          child: CircularProgressIndicator(color: AppColors.primary),
+        ),
+      ),
+      error: (_, _) => const SetupScreen(),
+      data: (_) => const HomeScreen(),
     );
   }
 }

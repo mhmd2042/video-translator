@@ -65,7 +65,7 @@ Restart=always
 RestartSec=5
 Environment=PORT=8001
 Environment=DATA_DIR=/home/$USER/translator/data
-Environment=AUTH_TOKEN=736008665mhmd
+Environment=AUTH_TOKEN=changeme_set_before_cloud_deploy
 
 [Install]
 WantedBy=multi-user.target

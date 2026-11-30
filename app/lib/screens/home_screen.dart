@@ -231,7 +231,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     final api = ref.read(apiServiceProvider);
     final res = await http.get(
       Uri.parse('${api.baseUrl}$outUrl'),
-      headers: ApiService.authHeaders,
+      headers: api.authHeaders,
     );
     if (res.statusCode != 200) throw Exception('HTTP ${res.statusCode}');
 
@@ -276,10 +276,19 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen(connectionProvider, (prev, next) {
+      final wasConnected = prev?.value == ConnectionStatus.connected;
+      final nowConnected = next.value == ConnectionStatus.connected;
+      if (prev != null && !wasConnected && nowConnected) {
+        ref.invalidate(languagesProvider);
+      }
+    });
     final jobsState = ref.watch(videoJobsProvider);
     final languages = ref.watch(languagesProvider);
     final langs = languages.valueOrNull ?? ApiService.fallbackLanguages;
-    final connStatus = ref.watch(connectionProvider);
+    final connStatus =
+        ref.watch(connectionProvider).valueOrNull ??
+        ConnectionStatus.connecting;
 
     return Scaffold(
       body: SafeArea(
@@ -344,12 +353,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       ConnectionStatus.offline => (
         Icons.cloud_off,
         AppColors.danger,
-        'غير متصل — اضغط لتغيير العنوان',
+        'غير متصل — جارٍ البحث التلقائي؛ اضغط لتغيير العنوان',
       ),
       ConnectionStatus.error => (
         Icons.cloud_off,
         AppColors.danger,
-        'خطأ في الاتصال — اضغط لتغيير العنوان',
+        'خطأ — جارٍ البحث التلقائي؛ اضغط لتغيير العنوان',
       ),
     };
     return IconButton(
@@ -363,65 +372,163 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   Future<void> _showServerDialog() async {
     final api = ref.read(apiServiceProvider);
     final controller = TextEditingController(text: api.baseUrl);
+    final tokenController = TextEditingController(text: api.configuredAuthToken ?? '');
+    bool testing = false;
+    bool testedOk = false;
+    String? error;
+
     final result = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: AppColors.surface,
-        title: const Text(
-          'عنوان الخادم',
-          style: TextStyle(fontWeight: FontWeight.w700),
-        ),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              'أدخل عنوان الخادم الذي يعمل عليه الباك-إند.\n'
-              'مثال: http://172.16.1.188:8001',
-              style: TextStyle(color: AppColors.textSecondary, fontSize: 13),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: controller,
-              keyboardType: TextInputType.url,
-              decoration: const InputDecoration(
-                hintText: 'http://192.168.1.100:8001',
-                prefixIcon: Icon(Icons.dns),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          backgroundColor: AppColors.surface,
+          title: const Text(
+            'عنوان الخادم',
+            style: TextStyle(fontWeight: FontWeight.w700),
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'أدخل عنوان الخادم الذي يعمل عليه الباك-إند.',
+                style: TextStyle(color: AppColors.textSecondary, fontSize: 13),
               ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: controller,
+                keyboardType: TextInputType.url,
+                textDirection: TextDirection.ltr,
+                decoration: const InputDecoration(
+                  hintText: 'http://192.168.1.15:8080',
+                  prefixIcon: Icon(Icons.dns, size: 20),
+                ),
+                onChanged: (_) => setDialogState(() {
+                  testedOk = false;
+                  error = null;
+                }),
+                onSubmitted: (_) async {
+                  setDialogState(() => testing = true);
+                  final url = _normalizeUrl(controller.text);
+                  final ok = await ApiService.testServerUrl(url);
+                  setDialogState(() {
+                    testing = false;
+                    testedOk = ok;
+                    error = ok
+                        ? null
+                        : 'تعذر الاتصال. تأكد من العنوان والشبكة.';
+                  });
+                },
+              ),
+              if (error != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  error!,
+                  style: AppTextStyles.caption.copyWith(
+                    color: AppColors.danger,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 16),
+              TextField(
+                controller: tokenController,
+                obscureText: true,
+                textDirection: TextDirection.ltr,
+                decoration: const InputDecoration(
+                  labelText: 'مفتاح الوصول (اختياري)',
+                  hintText: 'X-Auth-Token',
+                  prefixIcon: Icon(Icons.key, size: 20),
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                'هو مفتاح الحماية الذي يطلبه الخادم. يُحفظ على الجهاز فقط ولا يُضمَّن في التطبيق.',
+                style: AppTextStyles.caption.copyWith(
+                  color: AppColors.textSecondary,
+                ),
+              ),
+              if (testedOk) ...[
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    const Icon(
+                      Icons.check_circle,
+                      color: AppColors.success,
+                      size: 16,
+                    ),
+                    const SizedBox(width: 4),
+                    Text(
+                      'تم الاتصال بنجاح',
+                      style: AppTextStyles.caption.copyWith(
+                        color: AppColors.success,
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: testing
+                  ? null
+                  : () async {
+                      setDialogState(() => testing = true);
+                      final url = _normalizeUrl(controller.text);
+                      final ok = await ApiService.testServerUrl(url);
+                      setDialogState(() {
+                        testing = false;
+                        testedOk = ok;
+                        error = ok
+                            ? null
+                            : 'تعذر الاتصال. تأكد من العنوان والشبكة.';
+                      });
+                    },
+              child: testing
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Text('اختبار'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('إلغاء'),
+            ),
+            ElevatedButton(
+              onPressed: testedOk
+                  ? () => Navigator.pop(ctx, controller.text)
+                  : null,
+              child: const Text('حفظ'),
             ),
           ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('إلغاء'),
-          ),
-          ElevatedButton(
-            onPressed: () async {
-              var url = controller.text.trim();
-              url = url.replaceAll(RegExp(r'/$'), '');
-              if (!url.startsWith('http')) url = 'http://$url';
-              final uri = Uri.tryParse(url);
-              if (uri != null &&
-                  uri.scheme == 'https' &&
-                  RegExp(r'^\d{1,3}(\.\d{1,3}){3}$').hasMatch(uri.host)) {
-                url = url.replaceFirst('https://', 'http://');
-              }
-              Navigator.pop(ctx, url);
-            },
-            child: const Text('حفظ'),
-          ),
-        ],
       ),
     );
 
     if (result == null || result.isEmpty) return;
-    await ApiService.saveBaseUrl(result);
+    final url = _normalizeUrl(result);
     if (!mounted) return;
-    api.baseUrl = result;
-    api.disconnect();
-    await api.checkHealth();
+    await api.setAuthToken(tokenController.text);
+    await api.reconnect(url);
+    await api.setDiscoveryAnchor(url);
     ref.read(videoJobsProvider.notifier).refresh();
+    ref.invalidate(languagesProvider);
+    controller.dispose();
+    tokenController.dispose();
+  }
+
+  String _normalizeUrl(String raw) {
+    var url = raw.trim().replaceAll(RegExp(r'/$'), '');
+    if (url.isNotEmpty && !url.startsWith('http')) url = 'http://$url';
+    final uri = Uri.tryParse(url);
+    if (uri != null &&
+        uri.scheme == 'https' &&
+        RegExp(r'^\d{1,3}(\.\d{1,3}){3}$').hasMatch(uri.host)) {
+      url = url.replaceFirst('https://', 'http://');
+    }
+    return url;
   }
 
   Widget _buildSettingsCard(Map<String, String> langs) {
@@ -521,6 +628,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         child: CircularProgressIndicator(color: AppColors.primary),
       );
     }
+    if (jobsState.jobs.isEmpty && jobsState.error != null) {
+      return _buildJobsError(jobsState.error!);
+    }
     if (jobsState.jobs.isEmpty) {
       return const EmptyState(
         icon: Icons.video_library_outlined,
@@ -587,6 +697,49 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             onDownload: _downloadVideo,
             onCancel: _cancelJob,
             onDelete: _deleteJob,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildJobsError(String message) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(AppSpacing.s5),
+        child: Container(
+          padding: const EdgeInsets.all(AppSpacing.s4),
+          decoration: BoxDecoration(
+            color: AppColors.surface,
+            borderRadius: AppRadius.rMd,
+            border: Border.all(color: AppColors.border),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(
+                Icons.cloud_off,
+                color: AppColors.danger,
+                size: 40,
+              ),
+              const SizedBox(height: AppSpacing.s3),
+              Text(
+                message,
+                textAlign: TextAlign.center,
+                style: AppTextStyles.body.copyWith(
+                  color: AppColors.textSecondary,
+                ),
+              ),
+              const SizedBox(height: AppSpacing.s3),
+              OutlinedButton.icon(
+                onPressed: () {
+                  ref.read(videoJobsProvider.notifier).refresh();
+                  ref.invalidate(languagesProvider);
+                },
+                icon: const Icon(Icons.refresh, size: 18),
+                label: const Text('إعادة المحاولة'),
+              ),
+            ],
           ),
         ),
       ),
