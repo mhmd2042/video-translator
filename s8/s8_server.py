@@ -582,12 +582,12 @@ def _translate_deepl(text: str, src: str, tgt: str) -> str:
         if wait > 0:
             time.sleep(wait)
         _deepl_last = time.time()
-    form = urllib.parse.urlencode({
-        "auth_key": key,
-        "text": text,
-        "target_lang": tgt,
-        "source_lang": "en" if src == "auto" else src,
-    }).encode("utf-8")
+    # Never force auto -> 'en': a non-English video would be translated as
+    # if it were English. DeepL auto-detects when source_lang is omitted.
+    form_dict = {"auth_key": key, "text": text, "target_lang": tgt}
+    if src != "auto":
+        form_dict["source_lang"] = src
+    form = urllib.parse.urlencode(form_dict).encode("utf-8")
     req = urllib.request.Request(
         "https://api-free.deepl.com/v2/translate",
         data=form,
@@ -646,18 +646,76 @@ def normalize_english(text: str) -> str:
     return text
 
 
+_SENTENCE_END = (".", "!", "?", "\u3002", "\uff01", "\uff1f", "\u2026")
+
+
+def _detect_source_lang(text: str) -> str:
+    """Best-effort source language from script (for src='auto').
+
+    Providers behave badly with a blind 'auto': DeepL used to be forced to
+    'en', and Bing's auto-detect is weak on short fragments. Returns 'auto'
+    when nothing conclusive is found so Google can still auto-detect.
+    """
+    hiragana = any("\u3040" <= c <= "\u30ff" or "\u31f0" <= c <= "\u31ff" for c in text)
+    if hiragana:
+        return "ja"
+    if any("\uac00" <= c <= "\ud7af" for c in text):
+        return "ko"
+    cjk = sum(1 for c in text if "\u4e00" <= c <= "\u9fff" or "\u3400" <= c <= "\u4dbf")
+    arabic = sum(1 for c in text if "\u0600" <= c <= "\u06ff")
+    cyrillic = sum(1 for c in text if "\u0400" <= c <= "\u04ff")
+    latin = sum(1 for c in text if c.isascii() and c.isalpha())
+    if cjk and cjk >= latin:
+        return "zh"
+    if arabic and arabic >= latin:
+        return "ar"
+    if cyrillic and cyrillic >= latin:
+        return "ru"
+    if latin and _looks_like_english(text):
+        return "en"
+    return "auto"
+
+
+def _group_into_sentences(pending: list) -> list:
+    """Group adjacent segments into sentence-sized groups.
+
+    Whisper segments often split mid-sentence; translating each fragment in
+    isolation loses context. Groups accumulate segments until the text ends
+    with sentence-final punctuation (and is long enough to be worth it) or
+    grows past ~500 chars, so a batch cut rarely lands mid-sentence.
+    """
+    groups: list = []
+    cur: list = []
+    cur_len = 0
+    for pair in pending:
+        cur.append(pair)
+        cur_len += len(pair[1]) + 1
+        text = pair[1].strip()
+        ends_sentence = text.endswith(_SENTENCE_END)
+        if (ends_sentence and cur_len >= 80) or cur_len > 500:
+            groups.append(cur)
+            cur, cur_len = [], 0
+    if cur:
+        groups.append(cur)
+    return groups
+
+
 def translate_segments(segments: list, src: str, tgt: str, on_progress=None) -> dict:
     """Translate many segments with context: adjacent segments are joined with
-    newlines so Google Translate sees a full paragraph, not isolated fragments.
+    newlines so the provider sees a full paragraph, not isolated fragments.
     Returns {id: translated_text}."""
-    is_en = src == "en"
+    # Resolve 'auto' once from the whole transcript instead of per-segment
+    # guessing, so every provider in the chain gets the real source language.
+    resolved_src = src
+    if src == "auto":
+        joined_all = " ".join(str(it.get("text") or "") for it in segments)
+        resolved_src = _detect_source_lang(joined_all)
+    is_en = resolved_src == "en"
     results: dict = {}
     pending: list = []
     for item in segments:
         iid = item.get("id")
         text = str(item.get("text") or "").strip()
-        if src == "auto":
-            is_en = _looks_like_english(text)
         if is_en:
             text = normalize_english(text)
         if not _has_translatable_chars(text) or src == tgt:
@@ -665,29 +723,31 @@ def translate_segments(segments: list, src: str, tgt: str, on_progress=None) -> 
             continue
         pending.append((iid, text))
 
+    # Sentence-aware batches: group first, then pack groups (never splitting
+    # a group) up to the chunk limit.
     batches: list = []
     cur: list = []
     cur_len = 0
-    for pair in pending:
-        add = len(pair[1]) + 1
-        if cur and cur_len + add > _TRANSLATE_CHUNK:
+    for group in _group_into_sentences(pending):
+        glen = sum(len(t) + 1 for _, t in group)
+        if cur and cur_len + glen > _TRANSLATE_CHUNK:
             batches.append(cur)
             cur, cur_len = [], 0
-        cur.append(pair)
-        cur_len += add
+        cur.extend(group)
+        cur_len += glen
     if cur:
         batches.append(cur)
 
     total = len(batches)
     for batch_index, batch in enumerate(batches):
         joined = "\n".join(t for _, t in batch)
-        cache_key = f"{src}|{tgt}|{joined}"
+        cache_key = f"{resolved_src}|{tgt}|{joined}"
         with _translate_lock:
             cached = _translate_cache.get(cache_key)
         if cached is not None:
             translated = cached
         else:
-            translated = _translate_all(joined, src, tgt)
+            translated = _translate_all(joined, resolved_src, tgt)
             if translated.strip():
                 with _translate_lock:
                     _translate_cache[cache_key] = translated
@@ -700,13 +760,13 @@ def translate_segments(segments: list, src: str, tgt: str, on_progress=None) -> 
                 results[iid] = tr.strip()
         else:
             for iid, text in batch:
-                key = f"{src}|{tgt}|{text}"
+                key = f"{resolved_src}|{tgt}|{text}"
                 with _translate_lock:
                     cached = _translate_cache.get(key)
                 if cached is not None:
                     results[iid] = cached
                     continue
-                tr = _translate_all(text, src, tgt)
+                tr = _translate_all(text, resolved_src, tgt)
                 if tr.strip():
                     with _translate_lock:
                         _translate_cache[key] = tr
@@ -720,13 +780,13 @@ def translate_segments(segments: list, src: str, tgt: str, on_progress=None) -> 
         # the caller sees the segment id in the log.
         for iid, text in batch:
             if not results.get(iid, "").strip():
-                tr = _translate_all(text, src, tgt)
+                tr = _translate_all(text, resolved_src, tgt)
                 if tr and tr.strip():
                     results[iid] = tr.strip()
                     continue
                 raise RuntimeError(
                     f"empty translation for segment {iid!r} "
-                    f"(src={src}, tgt={tgt}, text={text[:80]!r})"
+                    f"(src={resolved_src}, tgt={tgt}, text={text[:80]!r})"
                 )
         if on_progress and total:
             on_progress(int((batch_index + 1) * 100 / total))

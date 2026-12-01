@@ -115,9 +115,15 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   Future<void> _processLocally(File file) async {
     final id = DateTime.now().millisecondsSinceEpoch.toString();
-    final model = _quality == 'pro'
-        ? WhisperModel.mediumEnQ8
-        : WhisperModel.baseEnQ8;
+    // English-only (*EnQ8) models are faster and more accurate for English,
+    // but they cannot transcribe other languages: an explicitly non-English
+    // source must use the multilingual model with the real language, or the
+    // transcript (and therefore the translation) is garbage.
+    final isEnglish = _sourceLang == 'en' || _sourceLang == 'auto';
+    final model = isEnglish
+        ? (_quality == 'pro' ? WhisperModel.mediumEnQ8 : WhisperModel.baseEnQ8)
+        : (_quality == 'pro' ? WhisperModel.medium : WhisperModel.base);
+    final whisperLang = _sourceLang == 'auto' ? 'en' : _sourceLang;
     final job = VideoJob(
       id: id,
       filename: file.uri.pathSegments.last,
@@ -159,25 +165,34 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       }
 
       checkCancel();
-      update(msg: 'استخراج الصوت من الفيديو...');
+      update(progress: 2, msg: 'استخراج الصوت من الفيديو...');
       final wavPath = await LocalTranscriber.extractAudioWav(file.path);
 
       checkCancel();
-      update(msg: 'تحميل النموذج وتفريغ الكلام...');
+      update(progress: 5, msg: 'تحميل النموذج وتفريغ الكلام...');
       final transcriber = LocalTranscriber(model: model);
       final isPro = _quality == 'pro';
       final segments = await transcriber.transcribe(
         wavPath,
-        language: _sourceLang == 'auto' ? 'en' : _sourceLang,
+        language: whisperLang,
         nProcessors: isPro ? 1 : 4,
         onProgress: (p) {
+          // Transcription is the first ~30% of the whole pipeline.
+          final mapped = 5 + (p * 25 ~/ 100);
           update(
-            progress: p < 5 ? 5 : p,
-            msg: 'تفريغ الكلام... ${p < 100 ? '$p%' : ''}',
+            progress: mapped,
+            msg: 'تفريغ الكلام... $p%',
           );
         },
       );
       if (segments.isEmpty) throw Exception('لم يُعثر على كلام في الفيديو');
+
+      // When the source was 'auto', detect it from the transcript script so
+      // the server translates from the real language instead of 'auto'
+      // (DeepL used to silently map auto -> English).
+      final detectedLang = _sourceLang == 'auto'
+          ? _detectLangFromText(segments.map((s) => s.text).join(' '))
+          : _sourceLang;
 
       checkCancel();
       update(
@@ -188,7 +203,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       final api = ref.read(apiServiceProvider);
       final map = await api.translateBatch(
         segments: segments.map((s) => s.toJson()).toList(),
-        sourceLang: _sourceLang,
+        sourceLang: detectedLang,
         targetLang: _targetLang,
       );
 
@@ -205,21 +220,69 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       ]);
 
       checkCancel();
+      update(progress: 55, msg: 'بناء ملف الترجمة...');
       update(status: 'burning', progress: 70, msg: 'حرق الترجمة على الخادم...');
       await api.startBurn(
         jobId: id,
         video: file,
         srtText: srt,
         targetLang: _targetLang,
-        sourceLang: _sourceLang,
+        sourceLang: detectedLang,
       );
+      // Burn accepted; the server job (same id) will flip this card to
+      // 'done' with the download link via SSE/poll. Until then show real
+      // progress instead of freezing at 70%.
+      update(progress: 90, msg: 'جارٍ تجهيز الفيديو المترجم...');
     } catch (e) {
       if (e.toString().contains('canceled')) {
         update(status: 'canceled', msg: 'أُلغيت المعالجة');
       } else {
         update(status: 'failed', msg: 'فشل: $e', error: e.toString());
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('فشلت معالجة ${file.uri.pathSegments.last}: $e'),
+              duration: const Duration(seconds: 5),
+            ),
+          );
+        }
+      }
+    } finally {
+      _cancelRequests.remove(id);
+    }
+  }
+
+  /// Best-effort source-language detection from transcript text, by script.
+  /// Returns 'auto' when nothing conclusive is found.
+  String _detectLangFromText(String text) {
+    var cjk = 0, arabic = 0, cyrillic = 0, latin = 0, other = 0;
+    var hasHiraganaKatakana = false, hasHangul = false;
+    for (final cp in text.runes) {
+      if ((cp >= 0x3040 && cp <= 0x30FF) || (cp >= 0x31F0 && cp <= 0x31FF)) {
+        hasHiraganaKatakana = true;
+      } else if (cp >= 0xAC00 && cp <= 0xD7AF) {
+        hasHangul = true;
+      } else if ((cp >= 0x4E00 && cp <= 0x9FFF) ||
+          (cp >= 0x3400 && cp <= 0x4DBF)) {
+        cjk++;
+      } else if (cp >= 0x0600 && cp <= 0x06FF) {
+        arabic++;
+      } else if (cp >= 0x0400 && cp <= 0x04FF) {
+        cyrillic++;
+      } else if ((cp >= 0x0041 && cp <= 0x005A) ||
+          (cp >= 0x0061 && cp <= 0x007A)) {
+        latin++;
+      } else if (cp > 0x7F) {
+        other++;
       }
     }
+    if (hasHiraganaKatakana) return 'ja';
+    if (hasHangul) return 'ko';
+    if (cjk > 0 && cjk >= latin) return 'zh';
+    if (arabic > 0 && arabic >= latin) return 'ar';
+    if (cyrillic > 0 && cyrillic >= latin) return 'ru';
+    if (latin > 0 && latin >= (cjk + arabic + cyrillic + other)) return 'en';
+    return 'auto';
   }
 
   static const _mediaChannel = MethodChannel(
@@ -299,7 +362,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             _buildSettingsCard(langs),
             _buildSectionTitle(jobsState),
             Expanded(child: _buildJobsList(jobsState, langs)),
-            _buildUploadButton(),
+            _buildUploadButton(jobsState),
           ],
         ),
       ),
@@ -742,16 +805,25 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     );
   }
 
-  Widget _buildUploadButton() {
+  Widget _buildUploadButton(VideoJobsState jobsState) {
+    // Show the live stage + real percentage of the active job on the button
+    // itself, so progress is visible from the moment a video is picked even
+    // while its card is still being laid out.
+    final active = jobsState.jobs.where((j) => j.isActive).toList();
+    final current = active.isNotEmpty ? active.first : null;
+    final busy = _uploading || current != null;
+    final label = current != null
+        ? '${current.stageMessage} ${current.progress}%'
+        : (_uploading ? 'جارٍ الرفع...' : 'إضافة فيديو');
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
       child: ElevatedButton.icon(
-        onPressed: _uploading ? null : _pickAndUpload,
+        onPressed: busy ? null : _pickAndUpload,
         style: ElevatedButton.styleFrom(
           backgroundColor: AppColors.primary,
           minimumSize: const Size.fromHeight(44),
         ),
-        icon: _uploading
+        icon: busy
             ? const SizedBox(
                 width: 18,
                 height: 18,
@@ -761,10 +833,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 ),
               )
             : const Icon(Icons.add, size: 20),
-        label: Text(
-          _uploading ? 'جارٍ الرفع...' : 'إضافة فيديو',
-          style: AppTextStyles.subtitle,
-        ),
+        label: Text(label, style: AppTextStyles.subtitle),
       ),
     );
   }

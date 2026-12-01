@@ -121,11 +121,25 @@ class VideoJobsNotifier extends StateNotifier<VideoJobsState> {
     state = state.copyWith(jobs: current, loading: false, error: null);
   }
 
+  /// Merges server jobs with local (on-device) jobs instead of replacing
+  /// the whole list. Local jobs are created by [_processLocally] in the home
+  /// screen with a millisecond-timestamp id and never exist on the server
+  /// until the burn step reuses the same id, so a plain replace wiped the
+  /// progress card the moment any refresh ran. Server data wins when the
+  /// same id exists on both sides (it carries the burn output URL and the
+  /// final 'done' status); local-only jobs are kept as-is.
   Future<void> loadJobs() async {
     try {
-      final jobs = await _api.fetchJobs();
-      state = state.copyWith(jobs: jobs, loading: false, error: null);
+      final serverJobs = await _api.fetchJobs();
+      final serverIds = {for (final j in serverJobs) j.id};
+      final merged = <VideoJob>[
+        ...serverJobs,
+        ...state.jobs.where((j) => !serverIds.contains(j.id)),
+      ];
+      merged.sort((a, b) => b.createdAt.compareTo(a.createdAt));
+      state = state.copyWith(jobs: merged, loading: false, error: null);
     } catch (_) {
+      // Keep the existing (local) jobs on failure instead of wiping the list.
       state = state.copyWith(loading: false, error: 'تعذر تحميل قائمة المهام');
     }
   }

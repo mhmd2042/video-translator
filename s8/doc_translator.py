@@ -17,7 +17,11 @@ from PIL import Image, ImageDraw, ImageFont
 TESSDATA = Path("/data/data/com.termux/files/usr/share/tessdata")
 AR_FONT = Path("/data/data/com.termux/files/usr/share/fonts/TTF/NotoNaskhArabic-Regular.ttf")
 LATIN_FONT = Path("/data/data/com.termux/files/usr/share/fonts/TTF/DejaVuSans.ttf")
-TESS_BIN = "tesseract"
+# Absolute path when present: the server normally runs with the Termux bin
+# dir on PATH, but a bare 'tesseract' lookup fails (PermissionError) when it
+# is started from a shell without that PATH (e.g. via run-as / a supervisor).
+_TERMUX_TESS = Path("/data/data/com.termux/files/usr/bin/tesseract")
+TESS_BIN = str(_TERMUX_TESS) if _TERMUX_TESS.exists() else "tesseract"
 
 RTL_LANGS = {"ar", "fa", "ur", "he", "ps", "sd", "ug"}
 GOOGLE_TO_TESS = {
@@ -161,6 +165,17 @@ def translate_epub(data, src, tgt, on_progress=None):
 # manga / manhwa
 # ---------------------------------------------------------------------------
 
+def _tessdata_dir_for(lang):
+    """Directory holding ``<lang>.traineddata``: main tessdata dir first,
+    then the ``fast/`` subset (where chi_sim lives on this server)."""
+    if (TESSDATA / f"{lang}.traineddata").exists():
+        return TESSDATA
+    fast = TESSDATA / "fast"
+    if (fast / f"{lang}.traineddata").exists():
+        return fast
+    return None
+
+
 def _ocr_words(img, lang, psm=None):
     import PIL.ImageOps
     prep = img.convert("L")
@@ -172,19 +187,36 @@ def _ocr_words(img, lang, psm=None):
     from PIL import ImageFilter
     prep = prep.filter(ImageFilter.SHARPEN)
     prep = prep.convert("RGB")
+    tess_dir = _tessdata_dir_for(lang)
+    if tess_dir is None:
+        raise RuntimeError(
+            f"OCR language data missing on server: '{lang}' "
+            f"(no {lang}.traineddata in tessdata or tessdata/fast)"
+        )
     with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
         tmp_name = tmp.name
     prep.save(tmp_name)
     try:
         env = dict(os.environ)
-        env["TESSDATA_PREFIX"] = str(TESSDATA)
-        cmd = [TESS_BIN, tmp_name, "stdout", "-l", lang, "tsv"]
+        env["TESSDATA_PREFIX"] = str(tess_dir)
+        # Use the absolute path of the 'tsv' config: tesseract looks for
+        # config files under <TESSDATA_PREFIX>/configs/, and the fast/ subset
+        # dir (used for chi_sim) has no configs/ dir, so bare 'tsv' fails
+        # there with "read_params_file: Can't open tsv" and yields no TSV.
+        tsv_cfg = TESSDATA / "configs" / "tsv"
+        cfg_arg = str(tsv_cfg) if tsv_cfg.exists() else "tsv"
+        cmd = [TESS_BIN, tmp_name, "stdout", "-l", lang, cfg_arg]
         if psm is not None:
             cmd += ["--psm", str(psm)]
         proc = subprocess.run(
             cmd,
             capture_output=True, text=True, timeout=300, env=env,
         )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"tesseract failed for lang '{lang}': "
+                f"{(proc.stderr or '').strip()[:200]}"
+            )
         tsv = proc.stdout
     finally:
         try:
@@ -580,6 +612,9 @@ def _looks_vertical(blocks):
 
 def translate_manga_page(img_bytes, src, tgt):
     img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+    # OCR needs an explicit language; 'auto' (or an unknown code) used to
+    # silently fall back to English OCR on Japanese/Chinese pages.
+    src = "ja" if src in ("auto", "", None) else src
     lang = GOOGLE_TO_TESS.get(src, "eng")
     words = _ocr_words(img, lang)
     if not words:
@@ -591,8 +626,8 @@ def translate_manga_page(img_bytes, src, tgt):
     if bubbles:
         blocks = bubbles
     vert_lang = VERT_LANG.get(lang)
-    if (vert_lang and _looks_vertical(blocks)
-            and (TESSDATA / f"{vert_lang}.traineddata").exists()):
+    vert_dir = _tessdata_dir_for(vert_lang) if vert_lang else None
+    if (vert_lang and _looks_vertical(blocks) and vert_dir is not None):
         vwords = _ocr_words(img, vert_lang, psm=5)
         if vwords:
             vblocks = _group_blocks(vwords)

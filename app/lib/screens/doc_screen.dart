@@ -288,7 +288,9 @@ class _DocScreenState extends ConsumerState<DocScreen> {
         selected: {_mode},
         onSelectionChanged: (s) => setState(() {
           _mode = s.first;
-          if (_mode == 'manga' && _sourceLang == 'auto') _sourceLang = 'en';
+          // Manga is Japanese by default; forcing 'auto' -> 'en' made the
+          // server run English OCR on Japanese pages (garbage output).
+          if (_mode == 'manga' && _sourceLang == 'auto') _sourceLang = 'ja';
           if (_mode == 'novel' && _sourceLang == '') _sourceLang = 'auto';
         }),
         style: ButtonStyle(
