@@ -64,7 +64,7 @@ class _DocScreenState extends ConsumerState<DocScreen> {
     await _api.ensureInitialized();
     await _loadLanguages();
     await _refresh();
-    _pollTimer = Timer.periodic(const Duration(seconds: 2), (_) => _refresh());
+    _pollTimer = Timer.periodic(const Duration(seconds: 3), (_) => _refresh());
   }
 
   Future<void> _loadLanguages() async {

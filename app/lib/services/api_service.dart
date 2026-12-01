@@ -292,8 +292,17 @@ class ApiService {
   HttpClientRequest? _sseRequest;
   final _listeners = <void Function(List<VideoJob>)>[];
   final _docListeners = <void Function(List<DocJob>)>[];
-  static const _pollInterval = Duration(seconds: 2);
-  static const _sseRetry = Duration(seconds: 3);
+  static const _pollInterval = Duration(seconds: 3);
+  // SSE reconnect backoff: starts at 3 s and doubles to a 30 s cap.
+  // The old code only delayed inside `catch`, so an HTTP error status
+  // (401/429) — which does NOT throw — reconnected with zero delay and
+  // hammered the server with thousands of GET /events.
+  int _sseBackoffSeconds = 3;
+  // True while the SSE stream is open; /jobs polling is skipped then
+  // because SSE already pushes job updates live.
+  bool _sseConnected = false;
+  // Polling pauses until this instant after the server answers 429.
+  DateTime? _pollPausedUntil;
 
   Future<Map<String, String>> fetchLanguages() async {
     await ensureInitialized();
@@ -320,7 +329,9 @@ class ApiService {
         'غير مصرّح (401): تحقق من مفتاح الوصول في إعدادات الخادم',
       );
     }
-    if (res.statusCode != 200) throw Exception('Failed to load jobs');
+    if (res.statusCode != 200) {
+      throw Exception('Failed to load jobs: ${res.statusCode}');
+    }
     final list = jsonDecode(res.body) as List;
     return list
         .map((j) => VideoJob.fromJson(j as Map<String, dynamic>))
@@ -394,6 +405,12 @@ class ApiService {
     if (res.statusCode == 401) {
       throw Exception(
         'غير مصرّح (401): تحقق من مفتاح الوصول في إعدادات الخادم',
+      );
+    }
+    if (res.statusCode == 429) {
+      final retry = res.headers['retry-after'];
+      throw Exception(
+        'Translation failed: 429${retry != null ? ' (retry after ${retry}s)' : ''}',
       );
     }
     if (res.statusCode != 200) {
@@ -583,11 +600,32 @@ class ApiService {
         }
         _sseRequest!.headers.set('Accept', 'text/event-stream');
         final response = await _sseRequest!.close();
+        if (response.statusCode != 200) {
+          // HTTP error (401/429/...): the stream body ends immediately,
+          // so without this branch the loop would spin with ZERO delay
+          // and flood the server with GET /events. Back off instead.
+          _sseConnected = false;
+          await response.drain();
+          await Future<void>.delayed(
+            Duration(seconds: _sseBackoffSeconds),
+          );
+          _sseBackoffSeconds = (_sseBackoffSeconds * 2).clamp(3, 30);
+          continue;
+        }
+        _sseConnected = true;
+        _sseBackoffSeconds = 3;
         await for (final chunk in response.transform(utf8.decoder)) {
           _parseSseChunk(chunk);
         }
+        // Stream ended without an error (server closed it): back off
+        // before reconnecting instead of reconnecting immediately.
+        _sseConnected = false;
+        await Future<void>.delayed(Duration(seconds: _sseBackoffSeconds));
+        _sseBackoffSeconds = (_sseBackoffSeconds * 2).clamp(3, 30);
       } catch (_) {
-        await Future<void>.delayed(_sseRetry);
+        _sseConnected = false;
+        await Future<void>.delayed(Duration(seconds: _sseBackoffSeconds));
+        _sseBackoffSeconds = (_sseBackoffSeconds * 2).clamp(3, 30);
       }
     }
   }
@@ -643,6 +681,13 @@ class ApiService {
   }
 
   Future<void> _poll() async {
+    // SSE already pushes job updates live; polling on top of it only
+    // doubles the read traffic. Poll only as a fallback while SSE is down.
+    if (_sseConnected) return;
+    if (_pollPausedUntil != null &&
+        DateTime.now().isBefore(_pollPausedUntil!)) {
+      return;
+    }
     try {
       final jobs = await fetchJobs();
       if (_listeners.isNotEmpty) {
@@ -650,7 +695,14 @@ class ApiService {
           l(jobs);
         }
       }
-    } catch (_) {}
+    } catch (e) {
+      // A 429 means the server is throttling us: stop polling for a
+      // while instead of hammering it on the next tick.
+      if (e.toString().contains('429')) {
+        _pollPausedUntil =
+            DateTime.now().add(const Duration(seconds: 10));
+      }
+    }
   }
 
   void disconnect() {

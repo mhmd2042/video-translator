@@ -206,30 +206,58 @@ def _const_eq(a: str, b: str) -> bool:
         return False
 
 
-# Brute-force sentinel: recent auth failures, sliding window. Quick Tunnels
-# present every remote caller as 127.0.0.1, so the window is deliberately
-# GLOBAL rather than per-IP (a per-IP map would be bypassed at this boundary).
-_AUTH_FAILURES = collections.deque()
+# Brute-force sentinel: recent auth failures, sliding window, tracked
+# PER CLIENT IP. The old code used one GLOBAL deque: a single client
+# polling a protected endpoint without a valid token (e.g. the app's SSE
+# reconnect loop after a 401) could trip the window for everybody, and
+# every later request -- including a legitimate POST /translate-batch --
+# then came back 429 ("too many attempts") until some client happened
+# to authenticate successfully. Per-IP tracking keeps one bad client
+# from poisoning the whole server; a global backstop (much higher)
+# still blunts a distributed brute-force flood. Stale entries are
+# pruned on every check, so the throttle self-heals after the window
+# passes even with no successful login.
+# (Quick Tunnels present every remote caller as 127.0.0.1; on the LAN
+# deployment the clients have distinct addresses, which is what this
+# per-IP window relies on.)
+_AUTH_FAILURES = {}  # client ip -> deque of failure timestamps (monotonic)
+_AUTH_GLOBAL_FAILURES = collections.deque()  # all failures, backstop
 _AUTH_MAX_FAILURES = 15
+_AUTH_GLOBAL_MAX_FAILURES = 120
 _AUTH_FULL_WINDOW = 30.0  # seconds
 
 
-def _auth_failure_throttled() -> bool:
-    """Record an auth failure; True once failures exceed the limit inside
-    the window (caller then replies 429 with Retry-After)."""
+def _prune_failures(dq) -> None:
     now = time.monotonic()
-    while _AUTH_FAILURES and now - _AUTH_FAILURES[0] > _AUTH_FULL_WINDOW:
-        _AUTH_FAILURES.popleft()
-    _AUTH_FAILURES.append(now)
-    return len(_AUTH_FAILURES) > _AUTH_MAX_FAILURES
+    while dq and now - dq[0] > _AUTH_FULL_WINDOW:
+        dq.popleft()
 
 
-def _auth_over_limit() -> bool:
-    return len(_AUTH_FAILURES) > _AUTH_MAX_FAILURES
+def _auth_failure_throttled(ip: str) -> bool:
+    """Record an auth failure from `ip`; True once that client (or the
+    whole server) exceeds the limit inside the window (caller then
+    replies 429 with Retry-After)."""
+    _prune_failures(_AUTH_GLOBAL_FAILURES)
+    dq = _AUTH_FAILURES.setdefault(ip, collections.deque())
+    _prune_failures(dq)
+    now = time.monotonic()
+    dq.append(now)
+    _AUTH_GLOBAL_FAILURES.append(now)
+    return len(dq) > _AUTH_MAX_FAILURES or len(_AUTH_GLOBAL_FAILURES) > _AUTH_GLOBAL_MAX_FAILURES
 
 
-def _auth_failure_reset() -> None:
-    _AUTH_FAILURES.clear()
+def _auth_over_limit(ip: str) -> bool:
+    _prune_failures(_AUTH_GLOBAL_FAILURES)
+    dq = _AUTH_FAILURES.get(ip)
+    if dq is not None:
+        _prune_failures(dq)
+        if len(dq) > _AUTH_MAX_FAILURES:
+            return True
+    return len(_AUTH_GLOBAL_FAILURES) > _AUTH_GLOBAL_MAX_FAILURES
+
+
+def _auth_failure_reset(ip: str) -> None:
+    _AUTH_FAILURES.pop(ip, None)
 
 
 def _safe_name(name: str) -> str:
@@ -922,16 +950,17 @@ class Handler(BaseHTTPRequestHandler):
         constant-time and failures are fed into the global throttler."""
         given = self.headers.get("X-Auth-Token", "")
         ok = AUTH_TOKEN != "" and _const_eq(given, AUTH_TOKEN)
+        ip = self.client_address[0]
         if ok:
-            _auth_failure_reset()
+            _auth_failure_reset(ip)
         else:
-            _auth_failure_throttled()
+            _auth_failure_throttled(ip)
         return ok
 
     def _forbidden_response(self):
         """401 on ordinary failures, 429 with Retry-After once the brute-
         force window trips. Uniform JSON, no leakage."""
-        if _auth_over_limit():
+        if _auth_over_limit(self.client_address[0]):
             return self._json(429, {"error": "too many attempts"}, extra={"Retry-After": "30"})
         return self._json(401, {"error": "unauthorized"})
 
@@ -1125,7 +1154,10 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(segments, list) or not segments:
             return self._json(400, {"error": "no segments"})
         if not _acquire_translate_token():
-            return self._json(429, {"error": "rate limited, try again shortly"})
+            # Tell the client how long to wait: one token refills every
+            # 1/8 s, so the bucket can serve again within ~1 s.
+            return self._json(429, {"error": "rate limited, try again shortly"},
+                              extra={"Retry-After": "1"})
         # H11: raw-segment dumps are OFF by default (RAW_EN_DUMP=1 to enable).
         # They store full video transcripts on the server disk.
         if RAW_EN_ENABLED:
