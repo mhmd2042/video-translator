@@ -72,6 +72,24 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   /// True while [_pumpQueue] is running.
   bool _processing = false;
 
+  /// A pump run was requested while [_pumpQueue] was already running.
+  /// The pump honours it in its `finally` block, so a resume that lands
+  /// while the pump is busy finishing another job can never be swallowed
+  /// (previously the resume's `_pumpQueue()` call returned at once on
+  /// `if (_processing) return` and nothing ever re-ran the pump, leaving
+  /// the job stuck in 'queued' forever).
+  bool _pumpPending = false;
+
+  /// Jobs with a pause request that has not landed yet: the job is still
+  /// running its current chunk/stage. A resume for one of these must wait
+  /// until the pause has actually taken effect (see [_resumePending]).
+  final Set<String> _pausingJobs = {};
+
+  /// Resume requests that arrived while the job was still pausing. They
+  /// are honoured by the `_PausedSignal` handler once the job is really
+  /// paused, instead of racing the pause.
+  final Set<String> _resumePending = {};
+
   /// Id of the job whose pipeline is currently executing (null between
   /// jobs). Used to decide whether a pause request can still land.
   String? _currentJobId;
@@ -201,6 +219,18 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         ),
       );
     }
+    _requestPump();
+  }
+
+  /// Request a pump run. If a pump is already running the request is
+  /// remembered in [_pumpPending] and honoured when that pump finishes,
+  /// so a resume (or a newly picked video) can never be lost to the
+  /// `if (_processing) return` early-out.
+  void _requestPump() {
+    if (_processing) {
+      _pumpPending = true;
+      return;
+    }
     unawaited(_pumpQueue());
   }
 
@@ -209,7 +239,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   /// user, or automatically on reconnect); finished / failed / cancelled
   /// jobs are dropped and the next one starts.
   Future<void> _pumpQueue() async {
-    if (_processing) return;
+    if (_processing) {
+      _pumpPending = true;
+      return;
+    }
     _processing = true;
     try {
       while (_queue.isNotEmpty) {
@@ -219,11 +252,31 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             outcome == _JobOutcome.networkPaused) {
           break;
         }
-        _queue.removeAt(0);
+        // Remove by id, not by index: a resume/retry may have inserted
+        // another job at the head while this one was running, and
+        // removeAt(0) would then drop the newly inserted job instead of
+        // the finished one, leaving it stuck in 'queued' forever.
+        _queue.removeWhere((q) => q.jobId == item.jobId);
+        // A deferred resume for a finished job can never land now.
+        _resumePending.remove(item.jobId);
         ref.read(videoJobsProvider.notifier).dequeueOrder(item.jobId);
       }
     } finally {
       _processing = false;
+      // A resume that arrived while the pump was still unwinding the
+      // paused job — after the `_PausedSignal` handler had already run,
+      // so it could not honour it — is honoured here instead: the paused
+      // job is still at the head, so the pump must run again. (Note:
+      // [_runJob]'s `finally` deliberately does NOT clear
+      // [_resumePending], or this check would never see the request.)
+      if (_queue.isNotEmpty &&
+          _resumePending.remove(_queue.first.jobId)) {
+        _pumpPending = true;
+      }
+      if (_pumpPending) {
+        _pumpPending = false;
+        unawaited(_pumpQueue());
+      }
     }
   }
 
@@ -340,7 +393,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         await saveCp();
       }
 
-      // -- Stage 2: transcribe in 60 s chunks, checkpoint after each ----
+      // -- Stage 2: transcribe in 20 s chunks, checkpoint after each ----
       if (checkpoint.stage == 'extracted') {
         checkCancel();
         checkPause();
@@ -510,6 +563,14 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       _showSnack(
         'تم الإيقاف المؤقت — التقدم محفوظ وسيُستأنف من آخر مقطع مكتمل',
       );
+      if (_resumePending.remove(id)) {
+        // A resume arrived while this pause was still landing: the job is
+        // already at the head of the queue, so just run the pump again
+        // instead of leaving it paused with a lost resume behind it.
+        // (_requestPump remembers the request if the pump is still busy
+        // finishing this very job.)
+        _requestPump();
+      }
       return _JobOutcome.paused;
     } catch (e) {
       if (e.toString().contains('canceled')) {
@@ -526,6 +587,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     } finally {
       _cancelRequests.remove(id);
       _pauseRequests.remove(id);
+      _pausingJobs.remove(id);
       if (_currentJobId == id) _currentJobId = null;
     }
   }
@@ -596,14 +658,19 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   // ------------------------------------------------------- user actions
 
-  /// Pause the currently running job. Takes effect at the next chunk /
-  /// stage boundary: a transcription chunk already in progress finishes
-  /// first (at most ~60 s of audio), then the job pauses with its progress
-  /// checkpointed. A job whose burn already reached the server cannot be
-  /// paused (the server finishes it); cancel it instead if needed.
+  /// Pause the currently running job. Takes effect within ~400 ms inside
+  /// transcription: the pause request is checked in the progress polling
+  /// of the current 20 s chunk and the wait is abandoned at once (the
+  /// native Whisper call itself cannot be cancelled, so its isolate
+  /// finishes that one short chunk on its own; only finished chunks are
+  /// checkpointed, so the abandoned chunk is redone on resume). At a
+  /// stage boundary it takes effect at the next `checkPause()`. A job
+  /// whose burn already reached the server cannot be paused (the server
+  /// finishes it); cancel it instead if needed.
   Future<void> _pauseJob(VideoJob job) async {
     if (job.id == _currentJobId) {
       _pauseRequests.add(job.id);
+      _pausingJobs.add(job.id);
       ref.read(videoJobsProvider.notifier).updateJob(
         job.id,
         (j) => j.copyWith(stageMessage: 'جارٍ الإيقاف المؤقت...'),
@@ -621,7 +688,24 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   /// Resume a paused job, or retry a failed / cancelled one, from its
   /// checkpoint — without asking the user to pick the file again. The job
   /// goes to the head of the queue.
+  ///
+  /// The status shown is honest about what happens next: when the job is
+  /// at the head and the pump is free it restarts at once, so it is shown
+  /// as running right away (with the stage it resumes from); 'queued' is
+  /// only shown when another job is genuinely running ahead of it.
   Future<void> _resumeJob(VideoJob job) async {
+    // Resume racing a pause that has not landed yet: the job is still
+    // running and its pause will flip it to 'paused' in a moment. Do not
+    // touch the queue or the status now; the `_PausedSignal` handler
+    // honours the deferred resume as soon as the pause takes effect.
+    if (_pausingJobs.contains(job.id)) {
+      _resumePending.add(job.id);
+      _showSnack(
+        'جارٍ إيقاف «${job.filename}» مؤقتاً — سيُستأنف تلقائياً فور اكتمال الإيقاف',
+        seconds: 4,
+      );
+      return;
+    }
     final existing = _queue.indexWhere((q) => q.jobId == job.id);
     if (existing >= 0) {
       final item = _queue.removeAt(existing);
@@ -659,7 +743,21 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       );
       final notifier = ref.read(videoJobsProvider.notifier);
       notifier.enqueueOrder(job.id);
-      notifier.updateJob(
+    }
+    _networkPaused.remove(job.id);
+    // Head of the queue with a free pump: the job restarts immediately,
+    // so show it running now — never 'queued' with "waiting your turn"
+    // while nothing else is running. Otherwise it really is waiting
+    // behind the job currently running.
+    final isHead = _queue.isNotEmpty && _queue.first.jobId == job.id;
+    if (isHead && !_processing) {
+      final (status, msg) = _resumeRunningStatus(job.id);
+      ref.read(videoJobsProvider.notifier).updateJob(
+        job.id,
+        (j) => j.copyWith(status: status, stageMessage: msg, error: null),
+      );
+    } else {
+      ref.read(videoJobsProvider.notifier).updateJob(
         job.id,
         (j) => j.copyWith(
           status: 'queued',
@@ -668,15 +766,27 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         ),
       );
     }
-    _networkPaused.remove(job.id);
-    ref.read(videoJobsProvider.notifier).updateJob(
-      job.id,
-      (j) => j.copyWith(
-        status: 'queued',
-        stageMessage: 'في انتظار دورك في القائمة',
-      ),
-    );
-    unawaited(_pumpQueue());
+    // _requestPump (not a bare _pumpQueue call): if the pump is still
+    // busy finishing a job, the request is remembered and honoured when
+    // it exits instead of being silently dropped.
+    _requestPump();
+  }
+
+  /// Running status + message to show the moment a resumed job restarts
+  /// at once, derived from its checkpoint stage so the card never claims
+  /// e.g. "transcribing" for a job that is about to burn. [_runJob]
+  /// overwrites both within milliseconds with the real stage.
+  (String, String) _resumeRunningStatus(String jobId) {
+    switch (_checkpoints[jobId]?.stage) {
+      case 'translated':
+        return ('burning', 'جارٍ الاستئناف — حرق الترجمة على الفيديو...');
+      case 'burning':
+        return ('burning', 'جارٍ الاستئناف — انتظار تجهيز الفيديو...');
+      case 'transcribed':
+        return ('translating', 'جارٍ الاستئناف — ترجمة المقاطع...');
+      default:
+        return ('transcribing', 'جارٍ الاستئناف من حيث توقفت...');
+    }
   }
 
   /// Move a queued job one step earlier / later in the waiting queue.

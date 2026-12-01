@@ -86,11 +86,24 @@ class LocalTranscriber {
   /// Each whisper segment becomes its own line. A lightweight gap-based
   /// diarization labels segments with a speaker number (1/2) so alternating
   /// dialogue gets separate, labelled lines.
+  ///
+  /// [shouldStop] is polled every 400 ms while the native call runs: when
+  /// it fires, [_TranscribeStopRequested] is thrown so the caller can pause
+  /// at once instead of waiting for the whole file. The native Whisper call
+  /// itself cannot be cancelled — whisper_kit's [Whisper.transcribe] takes
+  /// no cancellation token in 0.3.1 and runs the FFI call inside
+  /// `Isolate.run`, which exposes no kill handle — so the abandoned isolate
+  /// finishes its current audio on its own and its result is discarded.
+  /// That is why callers split audio into short chunks (see
+  /// [transcribeChunked]): the wasted work is bounded to one chunk, and
+  /// only finished chunks are checkpointed, so the abandoned chunk is
+  /// simply re-transcribed on resume.
   Future<List<LocalSegment>> transcribe(
     String wavPath, {
     String language = 'auto',
     int nProcessors = 4,
     void Function(int progress)? onProgress,
+    bool Function()? shouldStop,
   }) async {
     final request = TranscribeRequest(
       audio: wavPath,
@@ -106,18 +119,35 @@ class LocalTranscriber {
     // progress_callback while the transcription future runs.
     final progressFile = File('$wavPath.progress');
     var done = false;
-    final future = _whisper
-        .transcribe(transcribeRequest: request)
-        .whenComplete(() => done = true);
+    final future = _whisper.transcribe(transcribeRequest: request);
+    // Attach the completion flag with an error-swallowing handler: if the
+    // caller abandons this future on pause (see the poll loop below), a
+    // later native failure must never surface as an unhandled async error.
+    // Awaiting [future] at the end still reports its error normally.
+    future.then(
+      (_) {
+        done = true;
+      },
+      onError: (Object _, StackTrace _) {
+        done = true;
+      },
+    );
 
-    if (onProgress != null) {
+    if (onProgress != null || shouldStop != null) {
       while (!done) {
         await Future<void>.delayed(const Duration(milliseconds: 400));
         if (done) break;
+        // Pause requested mid-chunk: stop waiting now. The native call
+        // keeps running detached until its chunk ends (see the doc comment
+        // above); its result is discarded and the chunk is redone on
+        // resume, so no partial work is ever checkpointed as done.
+        if (shouldStop != null && shouldStop()) {
+          throw _TranscribeStopRequested();
+        }
         try {
           if (progressFile.existsSync()) {
             final v = int.tryParse((await progressFile.readAsString()).trim());
-            if (v != null) onProgress(v);
+            if (v != null) onProgress?.call(v);
           }
         } catch (_) {}
       }
@@ -170,23 +200,29 @@ class LocalTranscriber {
   /// whisper_kit exposes no streaming/partial API and every transcribe()
   /// call loads the model fresh in its own isolate, so a single call can
   /// neither be paused nor resumed mid-way. This method instead splits the
-  /// WAV into [chunkSeconds]-long slices (default 60 s), transcribes one
+  /// WAV into [chunkSeconds]-long slices (default 20 s), transcribes one
   /// slice at a time, and reports each finished slice through [onChunkDone]
   /// so the caller can checkpoint it to disk. [shouldStop] is consulted
-  /// between slices; when it returns true the in-progress slice finishes
-  /// and a [ChunkedTranscriptionPaused] carrying all completed segments is
+  /// between slices and every 400 ms inside a slice (see [transcribe]);
+  /// when it fires, the in-progress slice is abandoned and a
+  /// [ChunkedTranscriptionPaused] carrying all completed segments is
   /// thrown. Resuming passes the saved segments back as [alreadyDone] with
   /// [alreadyDoneUpToMs] and only the remaining slices are transcribed.
+  /// The abandoned slice is re-transcribed from scratch on resume: no
+  /// partial slice is ever checkpointed as done.
   ///
   /// Honest cost: one model load per slice, and a slice that straddles a
-  /// word boundary may split that word across two slices. If the WAV is
+  /// word boundary may split that word across two slices. 20 s slices keep
+  /// the worst pause latency to roughly one short slice while keeping the
+  /// extra model loads tolerable (60 s slices made a short single-slice
+  /// video unpausable during transcription at all). If the WAV is
   /// not 16-bit PCM this falls back to a single whole-file transcribe()
   /// (no chunk resume for that file).
   Future<List<LocalSegment>> transcribeChunked(
     String wavPath, {
     String language = 'auto',
     int nProcessors = 4,
-    int chunkSeconds = 60,
+    int chunkSeconds = 20,
     List<LocalSegment> alreadyDone = const [],
     int alreadyDoneUpToMs = 0,
     void Function(int progress)? onProgress,
@@ -197,11 +233,15 @@ class LocalTranscriber {
     final info = WavChunker.parse(bytes);
     if (info == null) {
       // Not PCM16: cannot slice safely — fall back to whole-file.
+      // shouldStop is still honoured inside transcribe(), so a pause
+      // lands promptly; resume restarts the whole file (nothing was
+      // checkpointed mid-file).
       return transcribe(
         wavPath,
         language: language,
         nProcessors: nProcessors,
         onProgress: onProgress,
+        shouldStop: shouldStop,
       );
     }
     final chunks = WavChunker.plan(info, chunkSeconds);
@@ -228,6 +268,7 @@ class LocalTranscriber {
           chunkPath,
           language: language,
           nProcessors: nProcessors,
+          shouldStop: shouldStop,
           onProgress: (p) {
             if (onProgress != null && totalMs > 0) {
               final overall =
@@ -253,6 +294,11 @@ class LocalTranscriber {
         doneUpToMs = chunk.endMs;
         onChunkDone?.call(List<LocalSegment>.unmodifiable(done), doneUpToMs);
         if (shouldStop != null && shouldStop()) pause();
+      } on _TranscribeStopRequested {
+        // Pause fired inside the chunk's Whisper call: abandon the slice.
+        // Only previously finished chunks are in [done], so the checkpoint
+        // stays exact and resume re-transcribes this slice from scratch.
+        pause();
       } finally {
         try {
           await File(chunkPath).delete();
@@ -304,3 +350,9 @@ class LocalTranscriber {
 
   String get modelName => _whisper.model.modelName;
 }
+
+/// Internal pause signal: [LocalTranscriber.transcribe] throws this when
+/// its [shouldStop] callback fires mid-chunk. It is caught inside
+/// [LocalTranscriber.transcribeChunked] and converted into a
+/// [ChunkedTranscriptionPaused] carrying only the finished chunks.
+class _TranscribeStopRequested implements Exception {}
