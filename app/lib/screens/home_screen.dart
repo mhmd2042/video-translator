@@ -14,15 +14,23 @@ import '../models/video_job.dart';
 import '../providers/providers.dart';
 import '../services/api_service.dart';
 import '../services/foreground_service.dart';
+import '../services/glossary.dart';
 import '../services/job_checkpoint.dart';
 import '../services/local_transcriber.dart';
 import '../services/relay_server.dart';
+import '../services/subtitle_format.dart';
+import '../services/subtitle_settings.dart';
+import '../services/subtitle_style.dart';
 import '../theme.dart';
 import '../widgets/app_logo.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/job_card.dart';
 import '../widgets/language_picker.dart';
 import 'doc_screen.dart';
+import 'glossary_screen.dart';
+import 'subtitle_editor_screen.dart';
+import 'subtitle_preview_screen.dart';
+import 'subtitle_settings_screen.dart';
 
 /// Outcome of one [_runJob] execution, decided by the queue pump.
 enum _JobOutcome { done, failed, canceled, paused, networkPaused }
@@ -109,6 +117,17 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   /// In-memory checkpoints, mirrored on disk (see [_checkpointDir]).
   final Map<String, JobCheckpoint> _checkpoints = {};
 
+  /// Subtitle appearance + dual-language + glossary, loaded from the
+  /// device at startup and reloaded after the settings screens close.
+  SubtitleStyle _subtitleStyle = SubtitleStyle.defaults;
+  bool _dualSubtitles = false;
+  Glossary _glossary = const Glossary();
+
+  /// Job ids whose checkpoint holds segments, i.e. jobs whose subtitles
+  /// can be edited / previewed / exported. Populated at startup from
+  /// the checkpoint dir and kept up to date as checkpoints are saved.
+  final Set<String> _editableJobIds = {};
+
   @override
   void initState() {
     super.initState();
@@ -127,6 +146,25 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     // only started manually now, on loopback, when the operator explicitly
     // needs the phone-relay translation path.
     unawaited(_registerRelayLoop());
+    unawaited(_loadSubtitleSettings());
+  }
+
+  /// Loads the saved subtitle style, dual-language toggle and glossary,
+  /// and scans the checkpoint dir for jobs whose subtitles can be edited.
+  Future<void> _loadSubtitleSettings() async {
+    _subtitleStyle = await SubtitleSettingsStore.loadStyle();
+    _dualSubtitles = await SubtitleSettingsStore.loadDual();
+    _glossary = await SubtitleSettingsStore.loadGlossary();
+    try {
+      final cps = await JobCheckpoint.loadAll(await _checkpointDir());
+      _editableJobIds
+        ..clear()
+        ..addAll([
+          for (final cp in cps)
+            if (cp.segments.isNotEmpty) cp.jobId,
+        ]);
+    } catch (_) {}
+    if (mounted) setState(() {});
   }
 
   Future<void> _registerRelayLoop() async {
@@ -383,6 +421,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         await checkpoint.save(await _checkpointDir());
       } catch (_) {}
       _checkpoints[id] = checkpoint;
+      if (checkpoint.segments.isNotEmpty) _editableJobIds.add(id);
     }
 
     // Last progress shown in the foreground-service notification, so
@@ -616,13 +655,32 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         );
         final api = ref.read(apiServiceProvider);
         try {
+          // Glossary (feature 5): shield fixed terms with placeholders
+          // before sending, restore the fixed translations afterwards.
+          // The checkpoint segments themselves are never modified — only
+          // the text sent to the server is protected. Skipped entirely
+          // when the glossary is empty (zero risk to normal translation).
+          final protector = GlossaryProtector(_glossary);
+          final sendSegments = _glossary.isEmpty
+              ? segments
+              : [
+                  for (final s in segments)
+                    LocalSegment(
+                      index: s.index,
+                      startMs: s.startMs,
+                      endMs: s.endMs,
+                      text: protector.protect(s.text),
+                      speaker: s.speaker,
+                    ),
+                ];
           final map = await api.translateBatch(
-            segments: segments.map((s) => s.toJson()).toList(),
+            segments: sendSegments.map((s) => s.toJson()).toList(),
             sourceLang: detectedLang,
             targetLang: checkpoint.targetLang,
           );
           checkpoint.translations = {
-            for (final e in map.entries) e.key.toString(): e.value,
+            for (final e in map.entries)
+              e.key.toString(): protector.restore(e.value),
           };
         } catch (e) {
           if (_isNetworkError(e)) {
@@ -634,24 +692,16 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         await saveCp();
       }
 
-      // -- Stage 4: build SRT (skipped when already built) --------------
-      if (checkpoint.srt == null) {
+      // -- Stage 4: build SRT -------------------------------------------
+      // Always rebuilt (not only when missing): the user may have edited
+      // the segments in the subtitle editor, or toggled dual-language,
+      // after the SRT was first built. Rebuilding is deterministic from
+      // segments + translations + the current dual setting, so a resume
+      // can never burn a stale SRT.
+      if (checkpoint.stage == 'translated') {
         checkCancel();
         checkPause();
-        final map = {
-          for (final e in checkpoint.translations.entries)
-            int.tryParse(e.key) ?? -1: e.value,
-        };
-        checkpoint.srt = LocalSegment.buildSrt([
-          for (final s in segments)
-            LocalSegment(
-              index: s.index,
-              startMs: s.startMs,
-              endMs: s.endMs,
-              text: map[s.index] ?? s.text,
-              speaker: s.speaker,
-            ),
-        ]);
+        checkpoint.srt = _buildSrtFromCheckpoint(checkpoint);
         await saveCp();
       }
 
@@ -674,6 +724,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             srtText: checkpoint.srt!,
             targetLang: checkpoint.targetLang,
             sourceLang: detectedLang,
+            subtitleStyle: _subtitleStyle,
           );
         } catch (e) {
           if (_isNetworkError(e)) {
@@ -970,6 +1021,105 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     return 'auto';
   }
 
+  /// Builds the SRT for a checkpoint from its segments + translations,
+  /// honouring the current dual-language setting. Shared by the pipeline
+  /// (stage 4) and the editor's save path, so both produce the same file.
+  String _buildSrtFromCheckpoint(JobCheckpoint checkpoint) {
+    final lines = linesFromCheckpoint(
+      checkpoint.segments,
+      checkpoint.translations,
+    );
+    return buildSrt(
+      lines,
+      mode: _dualSubtitles ? SubtitleMode.dual : SubtitleMode.translated,
+    );
+  }
+
+  /// Loads a job's checkpoint (memory first, then disk), or null when
+  /// there is none saved.
+  Future<JobCheckpoint?> _loadCheckpoint(String jobId) async {
+    final inMemory = _checkpoints[jobId];
+    if (inMemory != null) return inMemory;
+    try {
+      final cp = await JobCheckpoint.load(await _checkpointDir(), jobId);
+      if (cp != null) _checkpoints[jobId] = cp;
+      return cp;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Opens the in-app subtitle editor for [job]. After saving, the
+  /// in-memory checkpoint is refreshed so a later resume burns the
+  /// edited SRT (the pipeline rebuilds it again at stage 4 anyway).
+  Future<void> _openSubtitleEditor(VideoJob job) async {
+    final cp = await _loadCheckpoint(job.id);
+    if (cp == null || cp.segments.isEmpty) {
+      _showSnack('لا توجد ترجمة قابلة للتحرير لهذه المهمة بعد');
+      return;
+    }
+    final dir = await _checkpointDir();
+    if (!mounted) return;
+    final updated = await Navigator.push<JobCheckpoint>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => SubtitleEditorScreen(
+          checkpoint: cp,
+          checkpointDir: dir,
+          dual: _dualSubtitles,
+          alreadyBurned: job.isDone,
+        ),
+      ),
+    );
+    if (updated != null) {
+      _checkpoints[job.id] = updated;
+      _editableJobIds.add(job.id);
+      if (mounted) setState(() {});
+      _showSnack('تم حفظ التعديلات في ملف الترجمة');
+    }
+  }
+
+  /// Opens the pre-burn preview + subtitle export for [job].
+  Future<void> _openSubtitlePreview(VideoJob job) async {
+    final cp = await _loadCheckpoint(job.id);
+    if (cp == null || cp.segments.isEmpty) {
+      _showSnack('لا توجد ترجمة لمعاينتها لهذه المهمة بعد');
+      return;
+    }
+    if (!mounted) return;
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => SubtitlePreviewScreen(
+          checkpoint: cp,
+          style: _subtitleStyle,
+          dual: _dualSubtitles,
+        ),
+      ),
+    );
+  }
+
+  /// Opens the subtitle appearance settings; reloads them on return.
+  Future<void> _openSubtitleSettings() async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => const SubtitleSettingsScreen()),
+    );
+    _subtitleStyle = await SubtitleSettingsStore.loadStyle();
+    _dualSubtitles = await SubtitleSettingsStore.loadDual();
+    if (mounted) setState(() {});
+  }
+
+  /// Opens the glossary editor; reloads the glossary on return.
+  Future<void> _openGlossary() async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => const GlossaryScreen()),
+    );
+    _glossary = await SubtitleSettingsStore.loadGlossary();
+    if (mounted) setState(() {});
+  }
+
   static const _mediaChannel = MethodChannel(
     'com.videotrans.video_translator/media',
   );
@@ -1023,6 +1173,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     _queue.removeWhere((q) => q.jobId == job.id);
     _networkPaused.remove(job.id);
     _checkpoints.remove(job.id);
+    _editableJobIds.remove(job.id);
     try {
       await JobCheckpoint.delete(await _checkpointDir(), job.id);
     } catch (_) {}
@@ -1076,6 +1227,19 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             ),
           ),
           _docButton(),
+          const SizedBox(width: AppSpacing.s2),
+          IconButton(
+            onPressed: _openSubtitleSettings,
+            icon: const Icon(Icons.subtitles_outlined, size: 22),
+            tooltip: 'إعدادات الترجمة (الشكل والمزدوجة)',
+            color: AppColors.textSecondary,
+          ),
+          IconButton(
+            onPressed: _openGlossary,
+            icon: const Icon(Icons.menu_book_outlined, size: 22),
+            tooltip: 'قاموس المصطلحات',
+            color: AppColors.textSecondary,
+          ),
           const SizedBox(width: AppSpacing.s2),
           _serverStatus(connStatus),
         ],
@@ -1459,6 +1623,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             onPause: _pauseJob,
             onResume: _resumeJob,
             onRetry: _resumeJob,
+            onEditSubtitles: _editableJobIds.contains(jobsState.jobs[i].id)
+                ? _openSubtitleEditor
+                : null,
+            onPreview: _editableJobIds.contains(jobsState.jobs[i].id)
+                ? _openSubtitlePreview
+                : null,
             onMoveEarlier: (job) => _moveQueued(job, earlier: true),
             onMoveLater: (job) => _moveQueued(job, earlier: false),
             queuePosition: jobsState.queuePosition(jobsState.jobs[i].id),

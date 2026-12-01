@@ -10,6 +10,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import '../config/server_config.dart';
 import '../models/video_job.dart';
 import '../models/doc_job.dart';
+import '../services/subtitle_style.dart';
 
 enum ConnectionStatus { connected, connecting, offline, error }
 
@@ -426,12 +427,17 @@ class ApiService {
     return result;
   }
 
+  /// Starts a burn. [subtitleStyle] (when set) is sent as the
+  /// `subtitle_style` field so the server applies the user's font size /
+  /// colour / outline / background / position via ffmpeg `force_style`.
+  /// Omitted (null) keeps the server's per-language default style.
   Future<void> startBurn({
     required String jobId,
     required File video,
     required String srtText,
     required String targetLang,
     required String sourceLang,
+    SubtitleStyle? subtitleStyle,
   }) async {
     final uri = Uri.parse('$baseUrl/burn');
     final req = http.MultipartRequest('POST', uri)
@@ -440,6 +446,9 @@ class ApiService {
       ..fields['target_lang'] = targetLang
       ..fields['source_lang'] = sourceLang
       ..fields['srt'] = srtText;
+    if (subtitleStyle != null) {
+      req.fields['subtitle_style'] = jsonEncode(subtitleStyle.toJson());
+    }
     req.files.add(
       await http.MultipartFile.fromPath(
         'files',

@@ -18,6 +18,8 @@ class JobCard extends StatelessWidget {
     this.onRetry,
     this.onMoveEarlier,
     this.onMoveLater,
+    this.onEditSubtitles,
+    this.onPreview,
     this.queuePosition = 0,
     this.queueLength = 0,
   });
@@ -41,6 +43,13 @@ class JobCard extends StatelessWidget {
   /// Reorder a queued job in the waiting queue.
   final Future<void> Function(VideoJob)? onMoveEarlier;
   final Future<void> Function(VideoJob)? onMoveLater;
+
+  /// Open the in-app subtitle editor for this job (only passed when the
+  /// job has a checkpoint with segments to edit).
+  final Future<void> Function(VideoJob)? onEditSubtitles;
+
+  /// Open the pre-burn preview + subtitle export for this job.
+  final Future<void> Function(VideoJob)? onPreview;
 
   /// 1-based position in the waiting queue (0 = not queued).
   final int queuePosition;
@@ -281,6 +290,37 @@ class JobCard extends StatelessWidget {
                   icon: const Icon(Icons.delete_outline, size: 18),
                   label: const Text('حذف الفيديو'),
                 ),
+              ),
+            ],
+            // Subtitle tools: shown for jobs that are not running/queued
+            // and have a checkpoint with segments (editor + preview).
+            // They sit alongside the state buttons above, so a paused,
+            // failed or finished job can be edited / previewed / exported.
+            if ((onEditSubtitles != null || onPreview != null) &&
+                !job.isActive &&
+                !job.isQueued) ...[
+              const SizedBox(height: AppSpacing.s2),
+              Row(
+                children: [
+                  if (onPreview != null)
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () => onPreview!(job),
+                        icon: const Icon(Icons.play_circle_outline, size: 18),
+                        label: const Text('معاينة وتصدير'),
+                      ),
+                    ),
+                  if (onPreview != null && onEditSubtitles != null)
+                    const SizedBox(width: 8),
+                  if (onEditSubtitles != null)
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () => onEditSubtitles!(job),
+                        icon: const Icon(Icons.edit_note, size: 18),
+                        label: const Text('تحرير الترجمة'),
+                      ),
+                    ),
+                ],
               ),
             ],
           ],

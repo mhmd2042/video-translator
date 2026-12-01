@@ -291,9 +291,53 @@ LANGUAGES = {
 }
 
 
-def _subtitle_style(target_lang: str) -> str:
+def _subtitle_style(target_lang: str, style: dict | None = None) -> str:
+    """ASS force_style for the ffmpeg `subtitles` filter.
+
+    Without [style] this returns the historical per-language default
+    (Noto Naskh Arabic for RTL targets, DejaVu Sans otherwise, size 24,
+    white, bottom-centre). With [style] — the JSON object the app sends
+    as the `subtitle_style` burn field (fontSize / colorHex / outline /
+    shadow / background / position / bold) — the matching fields are
+    overridden. Every value is validated/clamped here: a bad client value
+    can never reach the ffmpeg command line (the font name itself is
+    never client-controlled).
+    """
     font = "Noto Naskh Arabic" if target_lang in RTL_LANGUAGES else "DejaVu Sans"
-    return SUBTITLE_STYLE.format(font=font)
+    if not isinstance(style, dict):
+        return SUBTITLE_STYLE.format(font=font)
+    try:
+        size = int(style.get("fontSize", 24))
+    except (TypeError, ValueError):
+        size = 24
+    size = max(16, min(48, size))
+    color = str(style.get("colorHex", "FFFFFF")).lstrip("#").upper()
+    if not re.fullmatch(r"[0-9A-F]{6}", color):
+        color = "FFFFFF"
+    # ASS colours are &HAABBGGRR; primary is opaque (alpha 00).
+    primary = "&H00" + color[4:6] + color[2:4] + color[0:2]
+    try:
+        outline = int(style.get("outline", 2))
+    except (TypeError, ValueError):
+        outline = 2
+    outline = max(0, min(4, outline))
+    try:
+        shadow = int(style.get("shadow", 1))
+    except (TypeError, ValueError):
+        shadow = 1
+    shadow = max(0, min(2, shadow))
+    background = str(style.get("background", "none"))
+    border_style = {"box": 3, "semi": 4}.get(background, 1)
+    back = "&H00000000" if background == "box" else "&H80000000"
+    alignment = 8 if str(style.get("position", "bottom")) == "top" else 2
+    bold = 1 if style.get("bold", True) else 0
+    return (
+        f"FontName={font},FontSize={size},PrimaryColour={primary},"
+        "SecondaryColour=&H000000FF,OutlineColour=&H80000000,"
+        f"BackColour={back},Bold={bold},Italic=0,"
+        f"BorderStyle={border_style},Outline={outline},Shadow={shadow},"
+        f"Alignment={alignment},MarginV=30"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -797,7 +841,7 @@ def translate_segments(segments: list, src: str, tgt: str, on_progress=None) -> 
 # ffmpeg burn
 # ---------------------------------------------------------------------------
 
-def burn_srt(video_path: Path, srt_text: str, target_lang: str, output_path: Path, job_id: str | None = None) -> Path:
+def burn_srt(video_path: Path, srt_text: str, target_lang: str, output_path: Path, job_id: str | None = None, style: dict | None = None) -> Path:
     srt_path = UPLOADS_DIR / f"{output_path.stem}.srt"
     srt_path.write_text(srt_text, encoding="utf-8")
 
@@ -806,7 +850,7 @@ def burn_srt(video_path: Path, srt_text: str, target_lang: str, output_path: Pat
     srt_for_filter = srt_abs.replace("\\", "/").replace(":", "\\:")
     escaped = srt_for_filter.replace("'", "\\'")
     fontsdir = f":fontsdir={FONTS_DIR}" if os.path.isdir(FONTS_DIR) else ""
-    vf = f"subtitles='{escaped}'{fontsdir}:force_style='{_subtitle_style(target_lang)}'"
+    vf = f"subtitles='{escaped}'{fontsdir}:force_style='{_subtitle_style(target_lang, style)}'"
 
     cmd = [
         FFMPEG, "-y", "-i", video_abs,
@@ -1242,6 +1286,17 @@ class Handler(BaseHTTPRequestHandler):
         source_lang = str(form["fields"].get("source_lang") or "auto")
         job_id = str(form["fields"].get("job_id") or uuid.uuid4().hex[:12])
         srt_text = str(form["fields"].get("srt") or "")
+        # Optional client subtitle style (JSON): validated inside
+        # _subtitle_style; a bad value is ignored, never fatal.
+        style = None
+        raw_style = form["fields"].get("subtitle_style")
+        if raw_style:
+            try:
+                parsed = json.loads(raw_style)
+                if isinstance(parsed, dict):
+                    style = parsed
+            except Exception:
+                style = None
         files = form["files"]
         if not files:
             return self._json(400, {"error": "no files provided"})
@@ -1274,7 +1329,7 @@ class Handler(BaseHTTPRequestHandler):
 
         def worker():
             try:
-                burn_srt(video_path, srt_text, target_lang, output_path, job_id=job_id)
+                burn_srt(video_path, srt_text, target_lang, output_path, job_id=job_id, style=style)
                 with BURN_LOCK:
                     job = BURN_JOBS.get(job_id)
                     if job and job.get("status") != "canceled":

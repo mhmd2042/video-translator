@@ -1,0 +1,323 @@
+// Batch 1 subtitle features: editor ops, SRT/VTT/TXT builders,
+// dual-language mode, subtitle style -> ffmpeg force_style, and the
+// glossary placeholder protection used by the translate stage.
+import 'package:flutter_test/flutter_test.dart';
+import 'package:video_translator/services/glossary.dart';
+import 'package:video_translator/services/subtitle_format.dart';
+import 'package:video_translator/services/subtitle_style.dart';
+
+List<SubtitleLine> sampleLines() => [
+  const SubtitleLine(
+    index: 1,
+    startMs: 1000,
+    endMs: 3000,
+    original: 'Hello world',
+    translated: 'مرحبا بالعالم',
+  ),
+  const SubtitleLine(
+    index: 2,
+    startMs: 3500,
+    endMs: 6000,
+    original: 'How are you today',
+    translated: 'كيف حالك اليوم',
+  ),
+  const SubtitleLine(
+    index: 3,
+    startMs: 6500,
+    endMs: 9000,
+    original: 'Goodbye my friend',
+    translated: 'وداعا يا صديقي',
+  ),
+];
+
+void main() {
+  group('time format/parse', () {
+    test('formatSrtTime', () {
+      expect(formatSrtTime(0), '00:00:00,000');
+      expect(formatSrtTime(3723456), '01:02:03,456');
+    });
+
+    test('parseTimeToMs accepts , and . separators', () {
+      expect(parseTimeToMs('00:01:23,450'), 83450);
+      expect(parseTimeToMs('00:01:23.450'), 83450);
+      expect(parseTimeToMs('01:23,450'), 83450);
+      expect(parseTimeToMs('00:00:00,000'), 0);
+      expect(parseTimeToMs('garbage'), isNull);
+      expect(parseTimeToMs('00:61:00,000'), isNull);
+    });
+  });
+
+  group('builders', () {
+    test('buildSrt translated only', () {
+      final srt = buildSrt(sampleLines());
+      expect(srt, contains('1\n00:00:01,000 --> 00:00:03,000\nمرحبا بالعالم'));
+      expect(srt, isNot(contains('Hello world')));
+    });
+
+    test('buildSrt original only', () {
+      final srt = buildSrt(sampleLines(), mode: SubtitleMode.original);
+      expect(srt, contains('Hello world'));
+      expect(srt, isNot(contains('مرحبا')));
+    });
+
+    test('buildSrt dual puts original above translation', () {
+      final srt = buildSrt(sampleLines(), mode: SubtitleMode.dual);
+      final iOrig = srt.indexOf('Hello world');
+      final iTrans = srt.indexOf('مرحبا بالعالم');
+      expect(iOrig, greaterThanOrEqualTo(0));
+      expect(iTrans, greaterThan(iOrig));
+    });
+
+    test('buildVtt header and dot separator', () {
+      final vtt = buildVtt(sampleLines());
+      expect(vtt.startsWith('WEBVTT\n\n'), isTrue);
+      expect(vtt, contains('00:00:01.000 --> 00:00:03.000'));
+      expect(vtt, isNot(contains(',')));
+    });
+
+    test('buildTxt blocks separated by blank line', () {
+      final txt = buildTxt(sampleLines());
+      expect(txt, 'مرحبا بالعالم\n\nكيف حالك اليوم\n\nوداعا يا صديقي');
+    });
+
+    test('overlapping lines are clamped, never overlapping', () {
+      final lines = [
+        const SubtitleLine(
+          index: 1,
+          startMs: 1000,
+          endMs: 5000,
+          original: 'a',
+          translated: 'أ',
+        ),
+        const SubtitleLine(
+          index: 2,
+          startMs: 3000,
+          endMs: 6000,
+          original: 'b',
+          translated: 'ب',
+        ),
+      ];
+      final srt = buildSrt(lines);
+      expect(srt, contains('00:00:05,000 --> 00:00:06,000'));
+    });
+  });
+
+  group('checkpoint round trip', () {
+    test('linesFromCheckpoint + linesToCheckpoint preserve data', () {
+      final segments = [
+        {
+          'id': 1,
+          'text': 'Hello',
+          'start_ms': 0,
+          'end_ms': 2000,
+          'speaker': '1',
+        },
+        {'id': 2, 'text': 'World', 'start_ms': 2500, 'end_ms': 4000},
+      ];
+      final translations = {'1': 'مرحبا', '2': 'عالم'};
+      final lines = linesFromCheckpoint(segments, translations);
+      expect(lines.length, 2);
+      expect(lines[0].translated, 'مرحبا');
+      expect(lines[0].speaker, '1');
+      final back = linesToCheckpoint(lines);
+      expect(back.segments[1]['text'], 'World');
+      expect(back.translations['2'], 'عالم');
+    });
+  });
+
+  group('SubtitleEditor', () {
+    test('edit text and timing', () {
+      final ed = SubtitleEditor(sampleLines());
+      expect(ed.editText(0, translated: 'أهلا بالعالم'), isTrue);
+      expect(ed.lines[0].translated, 'أهلا بالعالم');
+      expect(ed.editTiming(0, startMs: 1200, endMs: 3200), isTrue);
+      expect(ed.lines[0].startMs, 1200);
+      // Timing is clamped to the next line's start, never overlapping it.
+      expect(ed.editTiming(0, endMs: 9000), isTrue);
+      expect(ed.lines[0].endMs, 3500);
+      // Invalid range rejected.
+      expect(ed.editTiming(1, startMs: 6000, endMs: 5000), isFalse);
+    });
+
+    test('split divides time and text at word boundaries', () {
+      final ed = SubtitleEditor(sampleLines());
+      expect(ed.split(1), isTrue);
+      expect(ed.lines.length, 4);
+      final a = ed.lines[1];
+      final b = ed.lines[2];
+      expect(a.endMs, b.startMs);
+      expect(a.original, 'How are');
+      expect(b.original, 'you today');
+      // 3-word translation splits after the 1st word (3 ~/ 2 == 1).
+      expect(a.translated, 'كيف');
+      expect(b.translated, 'حالك اليوم');
+      expect(ed.lines.map((l) => l.index).toList(), [1, 2, 3, 4]);
+    });
+
+    test('merge joins with the next line', () {
+      final ed = SubtitleEditor(sampleLines());
+      expect(ed.mergeWithNext(0), isTrue);
+      expect(ed.lines.length, 2);
+      expect(ed.lines[0].original, 'Hello world How are you today');
+      expect(ed.lines[0].translated, 'مرحبا بالعالم كيف حالك اليوم');
+      expect(ed.lines[0].startMs, 1000);
+      expect(ed.lines[0].endMs, 6000);
+      expect(ed.mergeWithNext(1), isFalse);
+    });
+
+    test('delete + undo + redo', () {
+      final ed = SubtitleEditor(sampleLines());
+      expect(ed.delete(1), isTrue);
+      expect(ed.lines.length, 2);
+      expect(ed.undo(), isTrue);
+      expect(ed.lines.length, 3);
+      expect(ed.lines[1].original, 'How are you today');
+      expect(ed.redo(), isTrue);
+      expect(ed.lines.length, 2);
+      expect(ed.canUndo, isTrue);
+      expect(ed.canRedo, isFalse);
+    });
+
+    test('search matches original and translated text', () {
+      final ed = SubtitleEditor(sampleLines());
+      expect(ed.search('world'), [0]);
+      expect(ed.search('كيف'), [1]);
+      expect(ed.search('zzz'), isEmpty);
+    });
+
+    test('editText with recordUndo false does not push undo', () {
+      final ed = SubtitleEditor(sampleLines());
+      ed.editText(0, translated: 'x', recordUndo: false);
+      expect(ed.canUndo, isFalse);
+      ed.snapshot();
+      ed.editText(0, translated: 'y', recordUndo: false);
+      expect(ed.undo(), isTrue);
+      // Undo restores the snapshot state ('x'), not the original text.
+      expect(ed.lines[0].translated, 'x');
+    });
+  });
+
+  test('activeLineAt finds the cue for a playback position', () {
+    final lines = sampleLines();
+    expect(activeLineAt(lines, 1500)?.index, 1);
+    expect(activeLineAt(lines, 3200), isNull);
+    expect(activeLineAt(lines, 9000), isNull);
+    expect(activeLineAt(lines, 8999)?.index, 3);
+  });
+
+  group('SubtitleStyle', () {
+    test('default force_style matches the historical server default', () {
+      expect(
+        SubtitleStyle.defaults.toForceStyle('DejaVu Sans'),
+        'FontName=DejaVu Sans,FontSize=24,PrimaryColour=&H00FFFFFF,'
+        'SecondaryColour=&H000000FF,OutlineColour=&H80000000,'
+        'BackColour=&H80000000,Bold=1,Italic=0,BorderStyle=1,'
+        'Outline=2,Shadow=1,Alignment=2,MarginV=30',
+      );
+    });
+
+    test('custom style: yellow, top, box background, size 30', () {
+      const style = SubtitleStyle(
+        fontSize: 30,
+        colorHex: 'FFE600',
+        outline: 3,
+        shadow: 0,
+        background: 'box',
+        position: 'top',
+        bold: false,
+      );
+      final fs = style.toForceStyle('Noto Naskh Arabic');
+      expect(fs, contains('FontSize=30'));
+      // FFE600 -> RRGGBB: R=FF G=E6 B=00 -> ASS &H00BBGGRR = &H0000E6FF
+      expect(fs, contains('PrimaryColour=&H0000E6FF'));
+      expect(fs, contains('BorderStyle=3'));
+      expect(fs, contains('BackColour=&H00000000'));
+      expect(fs, contains('Alignment=8'));
+      expect(fs, contains('Bold=0'));
+      expect(fs, contains('Outline=3'));
+      expect(fs, contains('Shadow=0'));
+    });
+
+    test('fromJson clamps and sanitizes bad values', () {
+      final style = SubtitleStyle.fromJson({
+        'fontSize': 999,
+        'colorHex': 'not-a-color',
+        'outline': -5,
+        'background': 'weird',
+        'position': 'sideways',
+        'bold': 'yes',
+      });
+      expect(style.fontSize, 48);
+      expect(style.colorHex, 'FFFFFF');
+      expect(style.outline, 0);
+      expect(style.background, 'none');
+      expect(style.position, 'bottom');
+      expect(style.bold, isTrue);
+    });
+
+    test('json round trip', () {
+      const style = SubtitleStyle(fontSize: 28, colorHex: '00E5FF');
+      final back = SubtitleStyle.fromJson(style.toJson());
+      expect(back.fontSize, 28);
+      expect(back.colorHex, '00E5FF');
+      expect(back.flutterColorValue, 0xFF00E5FF);
+    });
+  });
+
+  group('GlossaryProtector', () {
+    test('protect + restore round trip keeps the fixed translation', () {
+      final protector = GlossaryProtector(
+        const Glossary([
+          GlossaryEntry(term: 'Mohammed', replacement: 'محمد'),
+        ]),
+      );
+      final protected = protector.protect('Hello Mohammed, meet Mohammed.');
+      expect(protected, 'Hello __GLS0__, meet __GLS0__.');
+      expect(protector.lastProtectedCount, 1);
+      // Simulate a translator that leaves the token alone.
+      final translated = 'مرحبا __GLS0__، قابل __GLS0__.';
+      expect(protector.restore(translated), 'مرحبا محمد، قابل محمد.');
+    });
+
+    test('word boundaries: no match inside longer words', () {
+      final protector = GlossaryProtector(
+        const Glossary([GlossaryEntry(term: 'cat', replacement: 'قطة')]),
+      );
+      expect(protector.protect('concatenate the cat'), 'concatenate the __GLS0__');
+      expect(protector.protect('cats are cute'), 'cats are cute');
+    });
+
+    test('case-insensitive for Latin terms', () {
+      final protector = GlossaryProtector(
+        const Glossary([GlossaryEntry(term: 'iPhone', replacement: 'آيفون')]),
+      );
+      expect(protector.protect('my IPHONE and iphone'), 'my __GLS0__ and __GLS0__');
+      expect(protector.restore('هاتفي __GLS0__'), 'هاتفي آيفون');
+    });
+
+    test('Arabic term + multi-word term, longer first', () {
+      final protector = GlossaryProtector(
+        const Glossary([
+          GlossaryEntry(term: 'York', replacement: 'يورك'),
+          GlossaryEntry(term: 'New York', replacement: 'نيويورك'),
+        ]),
+      );
+      final protected = protector.protect('I live in New York');
+      expect(protected, 'I live in __GLS1__');
+      expect(protector.restore('أعيش في __GLS1__'), 'أعيش في نيويورك');
+    });
+
+    test('restore tolerates a space inside the token', () {
+      final protector = GlossaryProtector(
+        const Glossary([GlossaryEntry(term: 'X', replacement: 'س')]),
+      );
+      expect(protector.restore('a __GLS 0__ b'), 'a س b');
+    });
+
+    test('empty glossary is a no-op', () {
+      final protector = GlossaryProtector(const Glossary());
+      expect(protector.protect('Hello world'), 'Hello world');
+      expect(protector.restore('مرحبا'), 'مرحبا');
+    });
+  });
+}
