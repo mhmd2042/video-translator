@@ -1,10 +1,14 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path_provider/path_provider.dart';
 
 import '../models/video_job.dart';
 import '../models/doc_job.dart';
 import '../services/api_service.dart';
+import '../services/job_checkpoint.dart';
+import '../services/job_restore.dart';
 
 /// Sentinel used to distinguish "keep existing error" from "clear error"
 /// when copying [VideoJobsState].
@@ -118,6 +122,10 @@ class VideoJobsNotifier extends StateNotifier<VideoJobsState> {
 
   Future<void> _init() async {
     await _api.ensureInitialized();
+    // Restore jobs saved on disk first: without this the list started
+    // empty on every launch and only server jobs came back. Restored
+    // cards are merged with the server list below (server wins per id).
+    await _restoreLocalJobs();
     await loadJobs();
     _api.connectPoll(onUpdate: _handleUpdate);
     _api.connect(onUpdate: _handleUpdate);
@@ -154,6 +162,33 @@ class VideoJobsNotifier extends StateNotifier<VideoJobsState> {
       loading: false,
       error: null,
     );
+  }
+
+  /// Rebuilds one card per checkpoint saved on disk
+  /// (`<cache>/checkpoints/<jobId>.json`), so jobs survive closing and
+  /// reopening the app. Best-effort: any failure here must never block
+  /// the server list from loading below. Restored jobs are NOT queued:
+  /// the user resumes them manually from their card.
+  Future<void> _restoreLocalJobs() async {
+    try {
+      final dir = await getApplicationCacheDirectory();
+      final c = Directory('${dir.path}/checkpoints');
+      final checkpoints = await JobCheckpoint.loadAll(c);
+      if (checkpoints.isEmpty) return;
+      final existingIds = {for (final j in state.jobs) j.id};
+      final restored = <VideoJob>[];
+      for (final cp in checkpoints) {
+        if (existingIds.contains(cp.jobId)) continue;
+        restored.add(videoJobFromCheckpoint(cp));
+      }
+      if (restored.isEmpty) return;
+      state = state.copyWith(
+        jobs: sortJobs([...state.jobs, ...restored], state.queueOrder),
+        loading: false,
+      );
+    } catch (_) {
+      // Restoration must never break startup; the server list loads next.
+    }
   }
 
   /// Merges server jobs with local (on-device) jobs instead of replacing

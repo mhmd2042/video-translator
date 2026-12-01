@@ -7,11 +7,13 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:whisper_kit/whisper_kit.dart';
 
 import '../models/video_job.dart';
 import '../providers/providers.dart';
 import '../services/api_service.dart';
+import '../services/foreground_service.dart';
 import '../services/job_checkpoint.dart';
 import '../services/local_transcriber.dart';
 import '../services/relay_server.dart';
@@ -113,6 +115,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     _init();
   }
 
+  @override
+  void dispose() {
+    unawaited(ForegroundService.stop());
+    super.dispose();
+  }
+
   Future<void> _init() async {
     // C2: RelayServer is OFF by default. It used to start automatically and
     // listen on all interfaces (0.0.0.0:8899) with no authentication. It is
@@ -146,6 +154,47 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     final c = Directory('${dir.path}/checkpoints');
     if (!c.existsSync()) c.createSync(recursive: true);
     return c;
+  }
+
+  /// Asks once (at the first processing run) to exempt the app from
+  /// battery optimizations, so Doze / App Standby does not kill the
+  /// foreground service in the background. The dialog also explains the
+  /// manual MIUI "Autostart" step, which no app can enable itself.
+  Future<void> _maybeAskBatteryExemption() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (prefs.getBool('battery_exemption_asked') == true) return;
+      await prefs.setBool('battery_exemption_asked', true);
+      if (!mounted) return;
+      if (await ForegroundService.isIgnoringBatteryOptimizations) return;
+      if (!mounted) return;
+      final open = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: AppColors.surface,
+          title: const Text(
+            'العمل في الخلفية',
+            style: TextStyle(fontWeight: FontWeight.w700),
+          ),
+          content: const Text(
+            'ليستمر التطبيق في ترجمة الفيديو عند الخروج منه أو إطفاء الشاشة، اسمح له بتجاهل تحسين البطارية.\n\nملاحظة مهمة لأجهزة شاومي / ريدمي (MIUI): قد تحتاج أيضاً تفعيل «التشغيل التلقائي» يدوياً من إعدادات الجوال: الإعدادات ← التطبيقات ← مترجم الفيديو ← التشغيل التلقائي.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('لاحقاً'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('فتح الإعدادات'),
+            ),
+          ],
+        ),
+      );
+      if (open == true) {
+        await ForegroundService.requestIgnoreBatteryOptimizations();
+      }
+    } catch (_) {}
   }
 
   void _showSnack(String message, {int seconds = 4}) {
@@ -244,6 +293,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       return;
     }
     _processing = true;
+    // Ask once about ignoring battery optimizations, so background
+    // processing is not killed by Doze; the dialog also explains the
+    // manual MIUI Autostart step.
+    unawaited(_maybeAskBatteryExemption());
     try {
       while (_queue.isNotEmpty) {
         final item = _queue.first;
@@ -276,6 +329,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       if (_pumpPending) {
         _pumpPending = false;
         unawaited(_pumpQueue());
+      } else {
+        // Nothing is running any more: drop the foreground service so
+        // the notification disappears.
+        unawaited(ForegroundService.stop());
       }
     }
   }
@@ -328,6 +385,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       _checkpoints[id] = checkpoint;
     }
 
+    // Last progress shown in the foreground-service notification, so
+    // updates that carry only a new message do not reset the bar.
+    var fgProgress = checkpoint.progress;
+
     void update({
       String? status,
       int? progress,
@@ -344,6 +405,14 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           stageMessage: msg,
           outputUrl: outputUrl,
           error: error,
+        ),
+      );
+      if (progress != null) fgProgress = progress;
+      unawaited(
+        ForegroundService.update(
+          title: checkpoint.filename,
+          text: msg ?? 'جارٍ ترجمة الفيديو...',
+          progress: fgProgress,
         ),
       );
     }
@@ -375,6 +444,73 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     }
 
     try {
+      // Keep the process alive in the background while this job runs:
+      // the foreground service (with its progress notification) starts
+      // here and stops when the pump empties (see _pumpQueue finally).
+      unawaited(
+        ForegroundService.start(
+          title: checkpoint.filename,
+          text: 'جارٍ ترجمة الفيديو...',
+          progress: checkpoint.progress,
+        ),
+      );
+
+      // A checkpoint stuck at 'burning' means the burn already reached
+      // the server: there is nothing to run locally. Surface the
+      // server's truth instead of silently returning 'done' with a
+      // stale card (or leaving the card stuck if the server lost it).
+      if (checkpoint.stage == 'burning') {
+        update(
+          status: 'burning',
+          progress: 90,
+          msg: 'جارٍ التحقق من نتيجة الحرق على الخادم...',
+        );
+        try {
+          final serverJobs = await ref.read(apiServiceProvider).fetchJobs();
+          VideoJob? server;
+          for (final j in serverJobs) {
+            if (j.id == id) {
+              server = j;
+              break;
+            }
+          }
+          if (server == null) {
+            // The server no longer knows this job (expired / deleted):
+            // fall through and re-burn from the saved SRT instead of
+            // leaving a stuck card.
+            checkpoint.stage = 'translated';
+            await saveCp();
+          } else if (server.isDone) {
+            update(
+              status: 'done',
+              progress: 100,
+              msg: 'اكتملت الترجمة',
+              outputUrl: server.outputUrl,
+            );
+            return _JobOutcome.done;
+          } else if (server.isFailed) {
+            update(
+              status: 'failed',
+              msg: 'فشل الحرق على الخادم',
+              error: server.error,
+            );
+            return _JobOutcome.failed;
+          } else {
+            // Still burning on the server: SSE / poll will flip the
+            // card when it finishes.
+            return _JobOutcome.done;
+          }
+        } catch (_) {
+          // Offline: leave the card resumable and let the server
+          // refresh on reconnect sync the real state.
+          update(
+            status: 'paused',
+            msg: 'تعذر التحقق من نتيجة الحرق — استأنف عند عودة الاتصال',
+          );
+          return _JobOutcome.failed;
+        }
+      }
+
       // -- Stage 1: extract audio (skipped when already extracted) ------
       if (checkpoint.stage == 'start' ||
           checkpoint.wavPath == null ||

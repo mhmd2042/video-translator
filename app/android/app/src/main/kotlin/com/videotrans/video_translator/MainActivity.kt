@@ -1,12 +1,19 @@
 package com.videotrans.video_translator
 
+import android.Manifest
 import android.content.ContentValues
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.provider.MediaStore
+import android.provider.Settings
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -70,6 +77,77 @@ class MainActivity : FlutterActivity() {
                     else result.error("EXTRACT_FAILED", "could not extract audio", null)
                 }
                 else -> result.notImplemented()
+            }
+        }
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "com.videotrans.video_translator/foreground"
+        ).setMethodCallHandler { call, result ->
+            try {
+                when (call.method) {
+                    "start" -> {
+                        val title = call.argument<String>("title") ?: "مترجم الفيديو"
+                        val text = call.argument<String>("text") ?: "جارٍ ترجمة الفيديو..."
+                        val progress = call.argument<Int>("progress") ?: 0
+                        requestNotificationPermissionIfNeeded()
+                        TranslationService.start(this, title, text, progress)
+                        result.success(null)
+                    }
+                    "update" -> {
+                        val title = call.argument<String>("title") ?: "مترجم الفيديو"
+                        val text = call.argument<String>("text") ?: ""
+                        val progress = call.argument<Int>("progress") ?: -1
+                        TranslationService.updateProgress(this, title, text, progress)
+                        result.success(null)
+                    }
+                    "stop" -> {
+                        TranslationService.stop(this)
+                        result.success(null)
+                    }
+                    "isIgnoringBatteryOptimizations" -> {
+                        val pm = getSystemService(POWER_SERVICE) as PowerManager
+                        result.success(pm.isIgnoringBatteryOptimizations(packageName))
+                    }
+                    "requestIgnoreBatteryOptimizations" -> {
+                        val intent = Intent(
+                            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
+                        ).apply {
+                            data = Uri.parse("package:$packageName")
+                        }
+                        try {
+                            startActivity(intent)
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.success(false)
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
+            } catch (e: Exception) {
+                // Starting a foreground service from the background is
+                // restricted on Android 12+ (e.g. an auto-resume while the
+                // app is backgrounded). Never let that crash the app: the
+                // job simply continues without the service.
+                result.success(null)
+            }
+        }
+    }
+
+    /** Android 13+ needs the runtime POST_NOTIFICATIONS permission before
+     * a foreground-service notification can be shown. Fire-and-forget:
+     * the service still starts even if the user declines. */
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                ActivityCompat.requestPermissions(
+                    this,
+                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                    1001
+                )
             }
         }
     }

@@ -148,6 +148,27 @@ class JobCheckpoint {
       await File('${dir.path}/$jobId.json').delete();
     } catch (_) {}
   }
+
+  /// Loads every saved checkpoint in [dir] (one `<jobId>.json` file per
+  /// job), newest first. Corrupt files are skipped, never thrown: a bad
+  /// file must not block restoring the other jobs at startup.
+  static Future<List<JobCheckpoint>> loadAll(Directory dir) async {
+    final out = <JobCheckpoint>[];
+    if (!dir.existsSync()) return out;
+    final files = dir
+        .listSync()
+        .whereType<File>()
+        .where((f) => f.path.endsWith('.json'));
+    for (final f in files) {
+      try {
+        final data = jsonDecode(await f.readAsString()) as Map<String, dynamic>;
+        final cp = JobCheckpoint.fromJson(data);
+        if (cp.jobId.isNotEmpty) out.add(cp);
+      } catch (_) {}
+    }
+    out.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    return out;
+  }
 }
 
 /// Minimal RIFF/WAVE header info for the PCM16 mono 16 kHz WAV files the
