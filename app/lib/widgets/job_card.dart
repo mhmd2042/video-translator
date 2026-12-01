@@ -13,6 +13,13 @@ class JobCard extends StatelessWidget {
     required this.onDownload,
     this.onCancel,
     this.onDelete,
+    this.onPause,
+    this.onResume,
+    this.onRetry,
+    this.onMoveEarlier,
+    this.onMoveLater,
+    this.queuePosition = 0,
+    this.queueLength = 0,
   });
 
   final VideoJob job;
@@ -20,6 +27,24 @@ class JobCard extends StatelessWidget {
   final Future<void> Function(VideoJob) onDownload;
   final Future<void> Function(VideoJob)? onCancel;
   final Future<void> Function(VideoJob)? onDelete;
+
+  /// Pause a running job (progress is checkpointed, resume continues
+  /// from the last completed chunk/stage).
+  final Future<void> Function(VideoJob)? onPause;
+
+  /// Resume a paused job from its checkpoint.
+  final Future<void> Function(VideoJob)? onResume;
+
+  /// Retry a failed / cancelled job without re-picking the file.
+  final Future<void> Function(VideoJob)? onRetry;
+
+  /// Reorder a queued job in the waiting queue.
+  final Future<void> Function(VideoJob)? onMoveEarlier;
+  final Future<void> Function(VideoJob)? onMoveLater;
+
+  /// 1-based position in the waiting queue (0 = not queued).
+  final int queuePosition;
+  final int queueLength;
 
   @override
   Widget build(BuildContext context) {
@@ -61,8 +86,7 @@ class JobCard extends StatelessWidget {
               ],
             ),
             const SizedBox(height: AppSpacing.s3),
-            if (job.isActive) ...[
-              ClipRRect(
+            if (job.isActive || job.isPaused) ...[              ClipRRect(
                 borderRadius: AppRadius.rMd,
                 child: LinearProgressIndicator(
                   value: job.progress > 0 ? job.progress / 100 : null,
@@ -90,6 +114,15 @@ class JobCard extends StatelessWidget {
                   ),
                 ],
               ),
+            ] else if (job.isQueued) ...[
+              Text(
+                queuePosition > 0
+                    ? 'في الانتظار — الموضع $queuePosition من $queueLength في القائمة'
+                    : 'في الانتظار — سيبدأ بعد انتهاء الفيديو الحالي',
+                style: AppTextStyles.bodySmall.copyWith(
+                  color: AppColors.textSecondary,
+                ),
+              ),
             ] else if (job.isFailed)
               Text(
                 job.error ?? 'حدث خطأ أثناء المعالجة',
@@ -97,25 +130,144 @@ class JobCard extends StatelessWidget {
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(color: AppColors.danger, fontSize: 12),
               )
+            else if (job.isCanceled)
+              Text(
+                'أُلغيت المعالجة — يمكن إعادة المحاولة دون اختيار الملف من جديد',
+                style: AppTextStyles.bodySmall.copyWith(
+                  color: AppColors.textSecondary,
+                ),
+              )
             else if (job.isDone)
               _DownloadButton(job: job, onDownload: onDownload),
-            if (job.isActive && onCancel != null) ...[
+            if (job.isActive && !job.isQueued) ...[
               const SizedBox(height: AppSpacing.s2),
-              SizedBox(
-                width: double.infinity,
-                child: OutlinedButton.icon(
-                  onPressed: () => onCancel!(job),
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor: AppColors.danger,
-                    side: const BorderSide(color: AppColors.danger),
-                    padding: const EdgeInsets.symmetric(vertical: 10),
-                  ),
-                  icon: const Icon(Icons.stop_circle_outlined, size: 18),
-                  label: const Text('إيقاف المعالجة'),
-                ),
+              Row(
+                children: [
+                  if (onPause != null)
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () => onPause!(job),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: AppColors.warning,
+                          side: const BorderSide(color: AppColors.warning),
+                          padding: const EdgeInsets.symmetric(vertical: 10),
+                        ),
+                        icon: const Icon(Icons.pause, size: 18),
+                        label: const Text('إيقاف مؤقت'),
+                      ),
+                    ),
+                  if (onPause != null && onCancel != null)
+                    const SizedBox(width: 8),
+                  if (onCancel != null)
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () => onCancel!(job),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: AppColors.danger,
+                          side: const BorderSide(color: AppColors.danger),
+                          padding: const EdgeInsets.symmetric(vertical: 10),
+                        ),
+                        icon: const Icon(Icons.stop_circle_outlined, size: 18),
+                        label: const Text('إيقاف المعالجة'),
+                      ),
+                    ),
+                ],
               ),
-            ] else if ((job.isDone || job.isFailed || job.isCanceled) &&
-                onDelete != null) ...[
+            ] else if (job.isPaused) ...[
+              const SizedBox(height: AppSpacing.s2),
+              Row(
+                children: [
+                  if (onResume != null)
+                    Expanded(
+                      child: ElevatedButton.icon(
+                        onPressed: () => onResume!(job),
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: AppColors.primary,
+                          padding: const EdgeInsets.symmetric(vertical: 10),
+                        ),
+                        icon: const Icon(Icons.play_arrow, size: 18),
+                        label: const Text('استئناف'),
+                      ),
+                    ),
+                  if (onResume != null && onDelete != null)
+                    const SizedBox(width: 8),
+                  if (onDelete != null)
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () => onDelete!(job),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: AppColors.danger,
+                          side: const BorderSide(color: AppColors.danger),
+                          padding: const EdgeInsets.symmetric(vertical: 10),
+                        ),
+                        icon: const Icon(Icons.delete_outline, size: 18),
+                        label: const Text('حذف'),
+                      ),
+                    ),
+                ],
+              ),
+            ] else if (job.isQueued) ...[
+              const SizedBox(height: AppSpacing.s2),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: queuePosition > 1 && onMoveEarlier != null
+                          ? () => onMoveEarlier!(job)
+                          : null,
+                      icon: const Icon(Icons.arrow_upward, size: 18),
+                      label: const Text('قدّم'),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed:
+                          queuePosition > 0 &&
+                              queuePosition < queueLength &&
+                              onMoveLater != null
+                          ? () => onMoveLater!(job)
+                          : null,
+                      icon: const Icon(Icons.arrow_downward, size: 18),
+                      label: const Text('أخّر'),
+                    ),
+                  ),
+                ],
+              ),
+            ] else if (job.isRetriable) ...[
+              const SizedBox(height: AppSpacing.s2),
+              Row(
+                children: [
+                  if (onRetry != null)
+                    Expanded(
+                      child: ElevatedButton.icon(
+                        onPressed: () => onRetry!(job),
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: AppColors.primary,
+                          padding: const EdgeInsets.symmetric(vertical: 10),
+                        ),
+                        icon: const Icon(Icons.refresh, size: 18),
+                        label: const Text('إعادة المحاولة'),
+                      ),
+                    ),
+                  if (onRetry != null && onDelete != null)
+                    const SizedBox(width: 8),
+                  if (onDelete != null)
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () => onDelete!(job),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: AppColors.danger,
+                          side: const BorderSide(color: AppColors.danger),
+                          padding: const EdgeInsets.symmetric(vertical: 10),
+                        ),
+                        icon: const Icon(Icons.delete_outline, size: 18),
+                        label: const Text('حذف'),
+                      ),
+                    ),
+                ],
+              ),
+            ] else if (job.isDone && onDelete != null) ...[
               const SizedBox(height: AppSpacing.s2),
               SizedBox(
                 width: double.infinity,
@@ -127,7 +279,7 @@ class JobCard extends StatelessWidget {
                     padding: const EdgeInsets.symmetric(vertical: 10),
                   ),
                   icon: const Icon(Icons.delete_outline, size: 18),
-                  label: Text(job.isDone ? 'حذف الفيديو' : 'حذف'),
+                  label: const Text('حذف الفيديو'),
                 ),
               ),
             ],
@@ -144,6 +296,8 @@ class JobCard extends StatelessWidget {
       case 'translating':
         return AppColors.primary;
       case 'burning':
+        return AppColors.warning;
+      case 'paused':
         return AppColors.warning;
       default:
         return AppColors.primary;

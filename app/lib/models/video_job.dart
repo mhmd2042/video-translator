@@ -12,6 +12,11 @@ class VideoJob {
   final String createdAt;
   final String? finishedAt;
 
+  /// Original video path on this device (local jobs only; never comes from
+  /// the server). Kept so a failed / cancelled / paused job can be retried
+  /// or resumed without asking the user to pick the file again.
+  final String? filePath;
+
   VideoJob({
     required this.id,
     required this.filename,
@@ -25,6 +30,7 @@ class VideoJob {
     this.outputUrl,
     required this.createdAt,
     this.finishedAt,
+    this.filePath,
   });
 
   factory VideoJob.fromJson(Map<String, dynamic> json) {
@@ -47,8 +53,13 @@ class VideoJob {
   bool get isDone => status == 'done';
   bool get isFailed => status == 'failed';
   bool get isCanceled => status == 'canceled' || status == 'canceling';
+  bool get isPaused => status == 'paused';
+  bool get isQueued => status == 'queued';
+
+  /// Failed or cancelled jobs can be retried from their saved checkpoint
+  /// (or from scratch) without re-picking the file.
+  bool get isRetriable => isFailed || isCanceled;
   bool get isActive =>
-      status == 'queued' ||
       status == 'separating' ||
       status == 'transcribing' ||
       status == 'translating' ||
@@ -61,6 +72,7 @@ class VideoJob {
     String? error,
     String? outputUrl,
     String? finishedAt,
+    String? filePath,
   }) {
     return VideoJob(
       id: id,
@@ -75,6 +87,7 @@ class VideoJob {
       outputUrl: outputUrl ?? this.outputUrl,
       createdAt: createdAt,
       finishedAt: finishedAt ?? this.finishedAt,
+      filePath: filePath ?? this.filePath,
     );
   }
 }

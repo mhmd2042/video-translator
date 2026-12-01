@@ -16,6 +16,8 @@ class StatusIcon extends StatelessWidget {
       (false, 'burning') => (Icons.local_fire_department, AppColors.warning),
       (false, 'translating') => (Icons.translate, AppColors.primary),
       (false, 'transcribing') => (Icons.downloading, AppColors.primary),
+      (false, 'paused') => (Icons.pause_circle_outline, AppColors.warning),
+      (false, 'queued') => (Icons.hourglass_empty, AppColors.textSecondary),
       (false, 'canceling') => (Icons.cancel_outlined, AppColors.warning),
       _ => (Icons.hourglass_empty, AppColors.warning),
     };

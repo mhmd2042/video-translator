@@ -15,6 +15,8 @@ class StatusBadge extends StatelessWidget {
       (false, 'done') => ('مكتمل', AppColors.success),
       (false, 'canceled') => ('ملغى', AppColors.textSecondary),
       (false, 'canceling') => ('إيقاف...', AppColors.warning),
+      (false, 'paused') => ('متوقف مؤقتاً', AppColors.warning),
+      (false, 'queued') => ('في الانتظار', AppColors.textSecondary),
       (false, 'burning') => ('الحرق', AppColors.warning),
       (false, 'translating') => ('ترجمة', AppColors.primary),
       (false, 'transcribing') => ('تفريغ', AppColors.primary),

@@ -12,6 +12,7 @@ import 'package:whisper_kit/whisper_kit.dart';
 import '../models/video_job.dart';
 import '../providers/providers.dart';
 import '../services/api_service.dart';
+import '../services/job_checkpoint.dart';
 import '../services/local_transcriber.dart';
 import '../services/relay_server.dart';
 import '../theme.dart';
@@ -20,6 +21,37 @@ import '../widgets/empty_state.dart';
 import '../widgets/job_card.dart';
 import '../widgets/language_picker.dart';
 import 'doc_screen.dart';
+
+/// Outcome of one [_runJob] execution, decided by the queue pump.
+enum _JobOutcome { done, failed, canceled, paused, networkPaused }
+
+/// Internal control-flow signal: pause was requested (by the user, between
+/// stages / transcription chunks). Carries no data; the checkpoint already
+/// holds the saved progress.
+class _PausedSignal implements Exception {}
+
+/// One entry of the waiting queue: the picked file plus the settings it was
+/// picked with (languages/quality are snapshotted at pick time, so changing
+/// the settings later does not affect videos already queued).
+class _QueueItem {
+  final String jobId;
+  final String filePath;
+  final String sourceLang;
+  final String targetLang;
+  final String quality;
+
+  /// Resume from the saved checkpoint instead of starting over.
+  bool resumeFromCheckpoint;
+
+  _QueueItem({
+    required this.jobId,
+    required this.filePath,
+    required this.sourceLang,
+    required this.targetLang,
+    required this.quality,
+    this.resumeFromCheckpoint = false,
+  });
+}
 
 class HomeScreen extends ConsumerStatefulWidget {
   const HomeScreen({super.key});
@@ -32,8 +64,30 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   String _sourceLang = 'auto';
   String _targetLang = 'ar';
   String _quality = 'fast';
-  bool _uploading = false;
+
+  /// Waiting queue, head first. Processed strictly one at a time by
+  /// [_pumpQueue]; the add button never blocks on it.
+  final List<_QueueItem> _queue = [];
+
+  /// True while [_pumpQueue] is running.
+  bool _processing = false;
+
+  /// Id of the job whose pipeline is currently executing (null between
+  /// jobs). Used to decide whether a pause request can still land.
+  String? _currentJobId;
+
   final Set<String> _cancelRequests = {};
+  final Set<String> _pauseRequests = {};
+
+  /// Jobs auto-paused by a network drop; resumed automatically when the
+  /// connection comes back (see [_autoResumeNetworkPaused]).
+  final Set<String> _networkPaused = {};
+
+  /// Guard against double auto-resume of the same job.
+  final Set<String> _autoResuming = {};
+
+  /// In-memory checkpoints, mirrored on disk (see [_checkpointDir]).
+  final Map<String, JobCheckpoint> _checkpoints = {};
 
   @override
   void initState() {
@@ -69,6 +123,26 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     }
   }
 
+  Future<Directory> _checkpointDir() async {
+    final dir = await getApplicationCacheDirectory();
+    final c = Directory('${dir.path}/checkpoints');
+    if (!c.existsSync()) c.createSync(recursive: true);
+    return c;
+  }
+
+  void _showSnack(String message, {int seconds = 4}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message), duration: Duration(seconds: seconds)),
+    );
+  }
+
+  // ---------------------------------------------------------------- queue
+
+  /// Picks videos and appends them to the waiting queue. The button stays
+  /// enabled while another video is processing: picked videos simply wait
+  /// their turn. Each video gets its card (and its place in the counter)
+  /// immediately, before any processing starts.
   Future<void> _pickAndUpload() async {
     final result = await FilePicker.platform.pickFiles(
       type: FileType.custom,
@@ -97,45 +171,109 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         .toList();
     if (files.isEmpty) return;
 
-    setState(() => _uploading = true);
+    final notifier = ref.read(videoJobsProvider.notifier);
+    for (final f in files) {
+      // Millisecond ids must stay unique within one batch: ids double as
+      // the "local job" marker in VideoJobsNotifier.cancelJob.
+      await Future<void>.delayed(const Duration(milliseconds: 2));
+      final id = DateTime.now().millisecondsSinceEpoch.toString();
+      final job = VideoJob(
+        id: id,
+        filename: f.uri.pathSegments.last,
+        sourceLang: _sourceLang,
+        targetLang: _targetLang,
+        quality: _quality,
+        status: 'queued',
+        progress: 0,
+        stageMessage: 'في انتظار دورك في القائمة',
+        createdAt: DateTime.now().toIso8601String(),
+        filePath: f.path,
+      );
+      notifier.addJob(job);
+      notifier.enqueueOrder(id);
+      _queue.add(
+        _QueueItem(
+          jobId: id,
+          filePath: f.path,
+          sourceLang: _sourceLang,
+          targetLang: _targetLang,
+          quality: _quality,
+        ),
+      );
+    }
+    unawaited(_pumpQueue());
+  }
+
+  /// Runs the queue strictly one job at a time. A paused / network-paused
+  /// job stays at the head and stops the pump until it is resumed (by the
+  /// user, or automatically on reconnect); finished / failed / cancelled
+  /// jobs are dropped and the next one starts.
+  Future<void> _pumpQueue() async {
+    if (_processing) return;
+    _processing = true;
     try {
-      for (final f in files) {
-        await _processLocally(f);
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('تعذر رفع الفيديوهات: $e')));
+      while (_queue.isNotEmpty) {
+        final item = _queue.first;
+        final outcome = await _runJob(item);
+        if (outcome == _JobOutcome.paused ||
+            outcome == _JobOutcome.networkPaused) {
+          break;
+        }
+        _queue.removeAt(0);
+        ref.read(videoJobsProvider.notifier).dequeueOrder(item.jobId);
       }
     } finally {
-      if (mounted) setState(() => _uploading = false);
+      _processing = false;
     }
   }
 
-  Future<void> _processLocally(File file) async {
-    final id = DateTime.now().millisecondsSinceEpoch.toString();
-    // English-only (*EnQ8) models are faster and more accurate for English,
-    // but they cannot transcribe other languages: an explicitly non-English
-    // source must use the multilingual model with the real language, or the
-    // transcript (and therefore the translation) is garbage.
-    final isEnglish = _sourceLang == 'en' || _sourceLang == 'auto';
-    final model = isEnglish
-        ? (_quality == 'pro' ? WhisperModel.mediumEnQ8 : WhisperModel.baseEnQ8)
-        : (_quality == 'pro' ? WhisperModel.medium : WhisperModel.base);
-    final whisperLang = _sourceLang == 'auto' ? 'en' : _sourceLang;
-    final job = VideoJob(
-      id: id,
-      filename: file.uri.pathSegments.last,
-      sourceLang: _sourceLang,
-      targetLang: _targetLang,
-      quality: _quality,
-      status: 'transcribing',
-      progress: 0,
-      stageMessage: 'استخراج الصوت...',
-      createdAt: DateTime.now().toIso8601String(),
+  // ------------------------------------------------------------- pipeline
+
+  /// Runs one queued job through extract -> transcribe (chunked) ->
+  /// translate -> SRT -> burn, skipping every stage the checkpoint says is
+  /// already done. Returns how the run ended so the pump knows whether to
+  /// continue with the next video.
+  Future<_JobOutcome> _runJob(_QueueItem item) async {
+    final id = item.jobId;
+    _currentJobId = id;
+    final notifier = ref.read(videoJobsProvider.notifier);
+
+    JobCheckpoint? cp = _checkpoints[id];
+    if (cp == null) {
+      try {
+        cp = await JobCheckpoint.load(await _checkpointDir(), id);
+      } catch (_) {
+        cp = null;
+      }
+      if (cp != null) _checkpoints[id] = cp;
+    }
+    cp ??= JobCheckpoint(
+      jobId: id,
+      filePath: item.filePath,
+      filename: item.filePath.split('/').last,
+      sourceLang: item.sourceLang,
+      targetLang: item.targetLang,
+      quality: item.quality,
     );
-    ref.read(videoJobsProvider.notifier).addJob(job);
+    final checkpoint = cp;
+
+    final file = File(checkpoint.filePath);
+    if (!file.existsSync()) {
+      _updateJob(
+        id,
+        status: 'failed',
+        msg: 'فشل: الملف الأصلي غير موجود على الجهاز',
+        error: 'الملف الأصلي غير موجود: ${checkpoint.filePath}',
+      );
+      return _JobOutcome.failed;
+    }
+
+    Future<void> saveCp() async {
+      try {
+        await checkpoint.save(await _checkpointDir());
+      } catch (_) {}
+      _checkpoints[id] = checkpoint;
+    }
 
     void update({
       String? status,
@@ -145,111 +283,412 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       String? error,
     }) {
       if (!mounted) return;
-      ref
-          .read(videoJobsProvider.notifier)
-          .updateJob(
-            id,
-            (j) => j.copyWith(
-              status: status,
-              progress: progress,
-              stageMessage: msg,
-              outputUrl: outputUrl,
-              error: error,
-            ),
-          );
+      notifier.updateJob(
+        id,
+        (j) => j.copyWith(
+          status: status,
+          progress: progress,
+          stageMessage: msg,
+          outputUrl: outputUrl,
+          error: error,
+        ),
+      );
+    }
+
+    void checkCancel() {
+      if (_cancelRequests.contains(id)) throw Exception('canceled');
+    }
+
+    void checkPause() {
+      if (_pauseRequests.contains(id)) throw _PausedSignal();
+    }
+
+    /// Pauses the job because the network dropped mid-stage, keeping the
+    /// checkpoint so the auto-resume on reconnect continues from the same
+    /// stage instead of starting over.
+    Future<_JobOutcome> networkPause(String reason) async {
+      _networkPaused.add(id);
+      await saveCp();
+      update(
+        status: 'paused',
+        msg: 'انقطع الاتصال — سيُستأنف تلقائياً عند عودة النت',
+        error: reason,
+      );
+      _showSnack(
+        'انقطع الاتصال بالخادم — أُوقفت «${checkpoint.filename}» مؤقتاً وستُستأنف تلقائياً عند عودة الاتصال',
+        seconds: 5,
+      );
+      return _JobOutcome.networkPaused;
     }
 
     try {
-      void checkCancel() {
-        if (_cancelRequests.contains(id)) throw Exception('canceled');
+      // -- Stage 1: extract audio (skipped when already extracted) ------
+      if (checkpoint.stage == 'start' ||
+          checkpoint.wavPath == null ||
+          !File(checkpoint.wavPath!).existsSync()) {
+        checkCancel();
+        checkPause();
+        update(
+          status: 'transcribing',
+          progress: 2,
+          msg: 'استخراج الصوت من الفيديو...',
+        );
+        checkpoint.wavPath = await LocalTranscriber.extractAudioWav(
+          file.path,
+        );
+        checkpoint.stage = 'extracted';
+        await saveCp();
       }
 
-      checkCancel();
-      update(progress: 2, msg: 'استخراج الصوت من الفيديو...');
-      final wavPath = await LocalTranscriber.extractAudioWav(file.path);
-
-      checkCancel();
-      update(progress: 5, msg: 'تحميل النموذج وتفريغ الكلام...');
-      final transcriber = LocalTranscriber(model: model);
-      final isPro = _quality == 'pro';
-      final segments = await transcriber.transcribe(
-        wavPath,
-        language: whisperLang,
-        nProcessors: isPro ? 1 : 4,
-        onProgress: (p) {
-          // Transcription is the first ~30% of the whole pipeline.
-          final mapped = 5 + (p * 25 ~/ 100);
-          update(
-            progress: mapped,
-            msg: 'تفريغ الكلام... $p%',
+      // -- Stage 2: transcribe in 60 s chunks, checkpoint after each ----
+      if (checkpoint.stage == 'extracted') {
+        checkCancel();
+        checkPause();
+        update(progress: 5, msg: 'تحميل النموذج وتفريغ الكلام...');
+        // English-only (*EnQ8) models are faster and more accurate for English,
+        // but they cannot transcribe other languages: an explicitly non-English
+        // source must use the multilingual model with the real language, or the
+        // transcript (and therefore the translation) is garbage.
+        final isEnglish =
+            checkpoint.sourceLang == 'en' || checkpoint.sourceLang == 'auto';
+        final model = isEnglish
+            ? (checkpoint.quality == 'pro'
+                  ? WhisperModel.mediumEnQ8
+                  : WhisperModel.baseEnQ8)
+            : (checkpoint.quality == 'pro'
+                  ? WhisperModel.medium
+                  : WhisperModel.base);
+        final whisperLang = checkpoint.sourceLang == 'auto'
+            ? 'en'
+            : checkpoint.sourceLang;
+        final isPro = checkpoint.quality == 'pro';
+        final transcriber = LocalTranscriber(model: model);
+        final already = [
+          for (final m in checkpoint.segments) LocalSegment.fromJson(m),
+        ];
+        List<LocalSegment> segments;
+        try {
+          segments = await transcriber.transcribeChunked(
+            checkpoint.wavPath!,
+            language: whisperLang,
+            nProcessors: isPro ? 1 : 4,
+            alreadyDone: already,
+            alreadyDoneUpToMs: checkpoint.transcribedUpToMs,
+            onProgress: (p) {
+              // Transcription is the first ~30% of the whole pipeline.
+              final mapped = 5 + (p * 25 ~/ 100);
+              update(progress: mapped, msg: 'تفريغ الكلام... $p%');
+            },
+            onChunkDone: (done, upTo) {
+              checkpoint.segments = [
+                for (final s in done) s.toJson(),
+              ];
+              checkpoint.transcribedUpToMs = upTo;
+              unawaited(saveCp());
+            },
+            shouldStop: () => _pauseRequests.contains(id),
           );
-        },
-      );
-      if (segments.isEmpty) throw Exception('لم يُعثر على كلام في الفيديو');
+        } on ChunkedTranscriptionPaused catch (p) {
+          checkpoint.segments = p.partialSegments;
+          checkpoint.transcribedUpToMs = p.doneUpToMs;
+          await saveCp();
+          throw _PausedSignal();
+        }
+        if (segments.isEmpty) {
+          throw Exception('لم يُعثر على كلام في الفيديو');
+        }
+        checkpoint.segments = [for (final s in segments) s.toJson()];
+        checkpoint.stage = 'transcribed';
+        await saveCp();
+      }
+
+      final segments = [
+        for (final m in checkpoint.segments) LocalSegment.fromJson(m),
+      ];
 
       // When the source was 'auto', detect it from the transcript script so
       // the server translates from the real language instead of 'auto'
       // (DeepL used to silently map auto -> English).
-      final detectedLang = _sourceLang == 'auto'
-          ? _detectLangFromText(segments.map((s) => s.text).join(' '))
-          : _sourceLang;
+      final detectedLang = checkpoint.sourceLang == 'auto'
+          ? (checkpoint.detectedLang.isNotEmpty
+                ? checkpoint.detectedLang
+                : _detectLangFromText(segments.map((s) => s.text).join(' ')))
+          : checkpoint.sourceLang;
+      checkpoint.detectedLang = detectedLang;
 
-      checkCancel();
+      // -- Stage 3: translate (skipped when already translated) ---------
+      if (checkpoint.stage == 'transcribed') {
+        checkCancel();
+        checkPause();
+        update(
+          status: 'translating',
+          progress: 30,
+          msg: 'ترجمة ${segments.length} مقطع...',
+        );
+        final api = ref.read(apiServiceProvider);
+        try {
+          final map = await api.translateBatch(
+            segments: segments.map((s) => s.toJson()).toList(),
+            sourceLang: detectedLang,
+            targetLang: checkpoint.targetLang,
+          );
+          checkpoint.translations = {
+            for (final e in map.entries) e.key.toString(): e.value,
+          };
+        } catch (e) {
+          if (_isNetworkError(e)) {
+            return await networkPause('انقطع الاتصال أثناء الترجمة: $e');
+          }
+          rethrow;
+        }
+        checkpoint.stage = 'translated';
+        await saveCp();
+      }
+
+      // -- Stage 4: build SRT (skipped when already built) --------------
+      if (checkpoint.srt == null) {
+        checkCancel();
+        checkPause();
+        final map = {
+          for (final e in checkpoint.translations.entries)
+            int.tryParse(e.key) ?? -1: e.value,
+        };
+        checkpoint.srt = LocalSegment.buildSrt([
+          for (final s in segments)
+            LocalSegment(
+              index: s.index,
+              startMs: s.startMs,
+              endMs: s.endMs,
+              text: map[s.index] ?? s.text,
+              speaker: s.speaker,
+            ),
+        ]);
+        await saveCp();
+      }
+
+      // -- Stage 5: burn (re-uploaded on resume; earlier stages are not
+      //    repeated because the SRT and segments are already saved) ------
+      if (checkpoint.stage == 'translated') {
+        checkCancel();
+        checkPause();
+        update(progress: 55, msg: 'بناء ملف الترجمة...');
+        update(
+          status: 'burning',
+          progress: 70,
+          msg: 'حرق الترجمة على الخادم...',
+        );
+        final api = ref.read(apiServiceProvider);
+        try {
+          await api.startBurn(
+            jobId: id,
+            video: file,
+            srtText: checkpoint.srt!,
+            targetLang: checkpoint.targetLang,
+            sourceLang: detectedLang,
+          );
+        } catch (e) {
+          if (_isNetworkError(e)) {
+            return await networkPause('انقطع الاتصال أثناء الحرق: $e');
+          }
+          rethrow;
+        }
+        checkpoint.stage = 'burning';
+        await saveCp();
+        // Burn accepted; the server job (same id) will flip this card to
+        // 'done' with the download link via SSE/poll. Until then show real
+        // progress instead of freezing at 70%.
+        update(progress: 90, msg: 'جارٍ تجهيز الفيديو المترجم...');
+      }
+      return _JobOutcome.done;
+    } on _PausedSignal {
+      _pauseRequests.remove(id);
+      await saveCp();
       update(
-        status: 'translating',
-        progress: 30,
-        msg: 'ترجمة ${segments.length} مقطع...',
+        status: 'paused',
+        msg: 'متوقف مؤقتاً — اضغط استئناف للمتابعة من حيث توقفت',
       );
-      final api = ref.read(apiServiceProvider);
-      final map = await api.translateBatch(
-        segments: segments.map((s) => s.toJson()).toList(),
-        sourceLang: detectedLang,
-        targetLang: _targetLang,
+      _showSnack(
+        'تم الإيقاف المؤقت — التقدم محفوظ وسيُستأنف من آخر مقطع مكتمل',
       );
-
-      checkCancel();
-      final srt = LocalSegment.buildSrt([
-        for (final s in segments)
-          LocalSegment(
-            index: s.index,
-            startMs: s.startMs,
-            endMs: s.endMs,
-            text: map[s.index] ?? s.text,
-            speaker: s.speaker,
-          ),
-      ]);
-
-      checkCancel();
-      update(progress: 55, msg: 'بناء ملف الترجمة...');
-      update(status: 'burning', progress: 70, msg: 'حرق الترجمة على الخادم...');
-      await api.startBurn(
-        jobId: id,
-        video: file,
-        srtText: srt,
-        targetLang: _targetLang,
-        sourceLang: detectedLang,
-      );
-      // Burn accepted; the server job (same id) will flip this card to
-      // 'done' with the download link via SSE/poll. Until then show real
-      // progress instead of freezing at 70%.
-      update(progress: 90, msg: 'جارٍ تجهيز الفيديو المترجم...');
+      return _JobOutcome.paused;
     } catch (e) {
       if (e.toString().contains('canceled')) {
         update(status: 'canceled', msg: 'أُلغيت المعالجة');
+        return _JobOutcome.canceled;
       } else {
         update(status: 'failed', msg: 'فشل: $e', error: e.toString());
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('فشلت معالجة ${file.uri.pathSegments.last}: $e'),
-              duration: const Duration(seconds: 5),
-            ),
-          );
-        }
+        _showSnack(
+          'فشلت معالجة ${checkpoint.filename}: $e',
+          seconds: 5,
+        );
+        return _JobOutcome.failed;
       }
     } finally {
       _cancelRequests.remove(id);
+      _pauseRequests.remove(id);
+      if (_currentJobId == id) _currentJobId = null;
     }
+  }
+
+  void _updateJob(
+    String id, {
+    String? status,
+    String? msg,
+    String? error,
+  }) {
+    if (!mounted) return;
+    ref.read(videoJobsProvider.notifier).updateJob(
+      id,
+      (j) => j.copyWith(status: status, stageMessage: msg, error: error),
+    );
+  }
+
+  /// Network errors (socket / timeout / connection reset...) vs. real
+  /// failures (HTTP 4xx/5xx, empty transcript...). Only the former pause
+  /// the job for auto-resume; the latter fail it for manual retry.
+  bool _isNetworkError(Object e) {
+    if (e is SocketException ||
+        e is HttpException ||
+        e is TimeoutException ||
+        e is http.ClientException) {
+      return true;
+    }
+    final s = e.toString().toLowerCase();
+    return s.contains('socketexception') ||
+        s.contains('failed host lookup') ||
+        s.contains('network is unreachable') ||
+        s.contains('connection refused') ||
+        s.contains('connection reset') ||
+        s.contains('connection closed') ||
+        s.contains('broken pipe') ||
+        s.contains('software caused connection abort');
+  }
+
+  /// Auto-resume after the connection comes back: every job that was
+  /// auto-paused by a network drop restarts from its checkpoint, and the
+  /// user is told it resumed. Triggered from the connection listener in
+  /// [build].
+  void _autoResumeNetworkPaused() {
+    if (_networkPaused.isEmpty || !mounted) return;
+    final ids = _networkPaused.toList();
+    _networkPaused.clear();
+    for (final id in ids) {
+      if (_autoResuming.contains(id)) continue;
+      final jobs = ref.read(videoJobsProvider).jobs;
+      VideoJob? job;
+      for (final j in jobs) {
+        if (j.id == id) {
+          job = j;
+          break;
+        }
+      }
+      if (job == null || !job.isPaused) continue;
+      _autoResuming.add(id);
+      final name = job.filename;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _showSnack('عاد الاتصال — استئناف «$name» تلقائياً من حيث توقف');
+      });
+      unawaited(
+        _resumeJob(job).whenComplete(() => _autoResuming.remove(id)),
+      );
+    }
+  }
+
+  // ------------------------------------------------------- user actions
+
+  /// Pause the currently running job. Takes effect at the next chunk /
+  /// stage boundary: a transcription chunk already in progress finishes
+  /// first (at most ~60 s of audio), then the job pauses with its progress
+  /// checkpointed. A job whose burn already reached the server cannot be
+  /// paused (the server finishes it); cancel it instead if needed.
+  Future<void> _pauseJob(VideoJob job) async {
+    if (job.id == _currentJobId) {
+      _pauseRequests.add(job.id);
+      ref.read(videoJobsProvider.notifier).updateJob(
+        job.id,
+        (j) => j.copyWith(stageMessage: 'جارٍ الإيقاف المؤقت...'),
+      );
+    } else if (job.status == 'burning') {
+      _showSnack(
+        'الحرق يعمل على الخادم الآن ولا يمكن إيقافه مؤقتاً — سيكمل، ويمكنك إلغاؤه من بطاقته إن أردت',
+        seconds: 5,
+      );
+    } else {
+      _showSnack('لا يمكن الإيقاف المؤقت الآن');
+    }
+  }
+
+  /// Resume a paused job, or retry a failed / cancelled one, from its
+  /// checkpoint — without asking the user to pick the file again. The job
+  /// goes to the head of the queue.
+  Future<void> _resumeJob(VideoJob job) async {
+    final existing = _queue.indexWhere((q) => q.jobId == job.id);
+    if (existing >= 0) {
+      final item = _queue.removeAt(existing);
+      item.resumeFromCheckpoint = true;
+      _queue.insert(0, item);
+    } else {
+      String? filePath = job.filePath ?? _checkpoints[job.id]?.filePath;
+      if (filePath == null) {
+        try {
+          final cp = await JobCheckpoint.load(
+            await _checkpointDir(),
+            job.id,
+          );
+          filePath = cp?.filePath;
+          if (cp != null) _checkpoints[job.id] = cp;
+        } catch (_) {}
+      }
+      if (filePath == null || !File(filePath).existsSync()) {
+        _showSnack(
+          'تعذرت إعادة «${job.filename}»: الملف الأصلي غير موجود — أضف الفيديو من جديد',
+          seconds: 5,
+        );
+        return;
+      }
+      _queue.insert(
+        0,
+        _QueueItem(
+          jobId: job.id,
+          filePath: filePath,
+          sourceLang: job.sourceLang,
+          targetLang: job.targetLang,
+          quality: job.quality,
+          resumeFromCheckpoint: true,
+        ),
+      );
+      final notifier = ref.read(videoJobsProvider.notifier);
+      notifier.enqueueOrder(job.id);
+      notifier.updateJob(
+        job.id,
+        (j) => j.copyWith(
+          status: 'queued',
+          stageMessage: 'في انتظار دورك في القائمة',
+          error: null,
+        ),
+      );
+    }
+    _networkPaused.remove(job.id);
+    ref.read(videoJobsProvider.notifier).updateJob(
+      job.id,
+      (j) => j.copyWith(
+        status: 'queued',
+        stageMessage: 'في انتظار دورك في القائمة',
+      ),
+    );
+    unawaited(_pumpQueue());
+  }
+
+  /// Move a queued job one step earlier / later in the waiting queue.
+  Future<void> _moveQueued(VideoJob job, {required bool earlier}) async {
+    final i = _queue.indexWhere((q) => q.jobId == job.id);
+    if (i >= 0) {
+      final j = earlier ? i - 1 : i + 1;
+      if (j < 0 || j >= _queue.length) return;
+      final item = _queue.removeAt(i);
+      _queue.insert(j, item);
+    }
+    ref.read(videoJobsProvider.notifier).moveQueued(job.id, earlier: earlier);
   }
 
   /// Best-effort source-language detection from transcript text, by script.
@@ -335,6 +774,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }
 
   Future<void> _deleteJob(VideoJob job) async {
+    _queue.removeWhere((q) => q.jobId == job.id);
+    _networkPaused.remove(job.id);
+    _checkpoints.remove(job.id);
+    try {
+      await JobCheckpoint.delete(await _checkpointDir(), job.id);
+    } catch (_) {}
     ref.read(videoJobsProvider.notifier).deleteJob(job);
   }
 
@@ -345,6 +790,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       final nowConnected = next.value == ConnectionStatus.connected;
       if (prev != null && !wasConnected && nowConnected) {
         ref.invalidate(languagesProvider);
+        // Connection is back: auto-resume jobs paused by the drop.
+        _autoResumeNetworkPaused();
       }
     });
     final jobsState = ref.watch(videoJobsProvider);
@@ -671,6 +1118,13 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             ),
           ],
           const Spacer(),
+          if (jobsState.queuedCount > 0)
+            Text(
+              'في الانتظار: ${jobsState.queuedCount}',
+              style: AppTextStyles.caption.copyWith(color: AppColors.primary),
+            ),
+          if (jobsState.queuedCount > 0 && jobsState.activeCount > 0)
+            const SizedBox(width: 8),
           if (jobsState.activeCount > 0)
             Text(
               'نشطة: ${jobsState.activeCount}',
@@ -719,7 +1173,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           ),
           confirmDismiss: (_) async {
             final job = jobsState.jobs[i];
-            if (job.isActive) {
+            if (job.isActive && !job.isQueued) {
               if (!mounted) return false;
               ScaffoldMessenger.of(context).showSnackBar(
                 const SnackBar(content: Text('لا يمكن حذف مهمة نشطة')),
@@ -756,6 +1210,13 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             onDownload: _downloadVideo,
             onCancel: _cancelJob,
             onDelete: _deleteJob,
+            onPause: _pauseJob,
+            onResume: _resumeJob,
+            onRetry: _resumeJob,
+            onMoveEarlier: (job) => _moveQueued(job, earlier: true),
+            onMoveLater: (job) => _moveQueued(job, earlier: false),
+            queuePosition: jobsState.queuePosition(jobsState.jobs[i].id),
+            queueLength: jobsState.queueOrder.length,
           ),
         ),
       ),
@@ -806,24 +1267,27 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }
 
   Widget _buildUploadButton(VideoJobsState jobsState) {
-    // Show the live stage + real percentage of the active job on the button
-    // itself, so progress is visible from the moment a video is picked even
-    // while its card is still being laid out.
-    final active = jobsState.jobs.where((j) => j.isActive).toList();
+    // The add button is NEVER disabled while a job is running: picked
+    // videos join the waiting queue instead. The live stage + percentage
+    // of the running job is shown on the button itself, so progress is
+    // visible from the moment a video is picked.
+    final active = jobsState.jobs
+        .where((j) => j.isActive && !j.isQueued)
+        .toList();
     final current = active.isNotEmpty ? active.first : null;
-    final busy = _uploading || current != null;
+    final queued = jobsState.queuedCount;
     final label = current != null
         ? '${current.stageMessage} ${current.progress}%'
-        : (_uploading ? 'جارٍ الرفع...' : 'إضافة فيديو');
+        : (queued > 0 ? 'إضافة فيديو ($queued في الانتظار)' : 'إضافة فيديو');
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
       child: ElevatedButton.icon(
-        onPressed: busy ? null : _pickAndUpload,
+        onPressed: _pickAndUpload,
         style: ElevatedButton.styleFrom(
           backgroundColor: AppColors.primary,
           minimumSize: const Size.fromHeight(44),
         ),
-        icon: busy
+        icon: current != null
             ? const SizedBox(
                 width: 18,
                 height: 18,

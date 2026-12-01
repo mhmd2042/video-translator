@@ -54,11 +54,17 @@ class VideoJobsState {
   final String? error;
   final Map<String, int> downloadCounts;
 
+  /// Execution order of the waiting queue (local job ids, head first).
+  /// Jobs in this list are shown at the top of the list in queue order;
+  /// everything else is newest-first. Only local jobs are ever in here.
+  final List<String> queueOrder;
+
   const VideoJobsState({
     this.jobs = const [],
     this.loading = true,
     this.error,
     this.downloadCounts = const {},
+    this.queueOrder = const [],
   });
 
   VideoJobsState copyWith({
@@ -66,18 +72,39 @@ class VideoJobsState {
     bool? loading,
     Object? error = _clearError,
     Map<String, int>? downloadCounts,
+    List<String>? queueOrder,
   }) {
     return VideoJobsState(
       jobs: jobs ?? this.jobs,
       loading: loading ?? this.loading,
       error: identical(error, _clearError) ? this.error : error as String?,
       downloadCounts: downloadCounts ?? this.downloadCounts,
+      queueOrder: queueOrder ?? this.queueOrder,
     );
   }
 
   int get activeCount => jobs.where((j) => j.isActive).length;
   int get doneCount => jobs.where((j) => j.isDone).length;
+  int get queuedCount => jobs.where((j) => j.isQueued).length;
   int get totalDownloads => downloadCounts.values.fold(0, (a, b) => a + b);
+
+  /// 1-based position of [jobId] in the waiting queue, or 0 if not queued.
+  int queuePosition(String jobId) {
+    final i = queueOrder.indexOf(jobId);
+    return i < 0 ? 0 : i + 1;
+  }
+}
+
+/// Display order: queued jobs first, in queue (execution) order, then all
+/// other jobs newest-first. Kept in one place so server refreshes, SSE
+/// updates and local edits can never silently reorder the queue.
+List<VideoJob> sortJobs(List<VideoJob> jobs, List<String> queueOrder) {
+  final order = {for (var i = 0; i < queueOrder.length; i++) queueOrder[i]: i};
+  final queued = jobs.where((j) => order.containsKey(j.id)).toList()
+    ..sort((a, b) => order[a.id]!.compareTo(order[b.id]!));
+  final rest = jobs.where((j) => !order.containsKey(j.id)).toList()
+    ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+  return [...queued, ...rest];
 }
 
 class VideoJobsNotifier extends StateNotifier<VideoJobsState> {
@@ -112,13 +139,21 @@ class VideoJobsNotifier extends StateNotifier<VideoJobsState> {
     for (final u in updates) {
       final i = current.indexWhere((j) => j.id == u.id);
       if (i >= 0) {
-        current[i] = u;
+        // Server data wins, but a local-only field (the original file
+        // path, needed for retry) must survive the merge.
+        final keptPath = current[i].filePath;
+        current[i] = keptPath != null && u.filePath == null
+            ? u.copyWith(filePath: keptPath)
+            : u;
       } else {
         current.insert(0, u);
       }
     }
-    current.sort((a, b) => b.createdAt.compareTo(a.createdAt));
-    state = state.copyWith(jobs: current, loading: false, error: null);
+    state = state.copyWith(
+      jobs: sortJobs(current, state.queueOrder),
+      loading: false,
+      error: null,
+    );
   }
 
   /// Merges server jobs with local (on-device) jobs instead of replacing
@@ -136,8 +171,25 @@ class VideoJobsNotifier extends StateNotifier<VideoJobsState> {
         ...serverJobs,
         ...state.jobs.where((j) => !serverIds.contains(j.id)),
       ];
-      merged.sort((a, b) => b.createdAt.compareTo(a.createdAt));
-      state = state.copyWith(jobs: merged, loading: false, error: null);
+      // Preserve the local file path when the server version of a job
+      // replaces the local one (needed for retry after a burn failure).
+      for (var i = 0; i < merged.length; i++) {
+        VideoJob? local;
+        for (final j in state.jobs) {
+          if (j.id == merged[i].id) {
+            local = j;
+            break;
+          }
+        }
+        if (local?.filePath != null && merged[i].filePath == null) {
+          merged[i] = merged[i].copyWith(filePath: local!.filePath);
+        }
+      }
+      state = state.copyWith(
+        jobs: sortJobs(merged, state.queueOrder),
+        loading: false,
+        error: null,
+      );
     } catch (_) {
       // Keep the existing (local) jobs on failure instead of wiping the list.
       state = state.copyWith(loading: false, error: 'تعذر تحميل قائمة المهام');
@@ -147,14 +199,16 @@ class VideoJobsNotifier extends StateNotifier<VideoJobsState> {
   Future<void> refresh() async => loadJobs();
 
   void addJob(VideoJob job) {
-    state = state.copyWith(jobs: [job, ...state.jobs]);
+    state = state.copyWith(
+      jobs: sortJobs([job, ...state.jobs], state.queueOrder),
+    );
   }
 
   void updateJob(String id, VideoJob Function(VideoJob) transform) {
     final jobs = List<VideoJob>.from(state.jobs);
     final i = jobs.indexWhere((j) => j.id == id);
     if (i >= 0) jobs[i] = transform(jobs[i]);
-    state = state.copyWith(jobs: jobs);
+    state = state.copyWith(jobs: sortJobs(jobs, state.queueOrder));
   }
 
   void incrementDownload(String id) {
@@ -163,10 +217,48 @@ class VideoJobsNotifier extends StateNotifier<VideoJobsState> {
     state = state.copyWith(downloadCounts: counts);
   }
 
+  /// Appends [id] to the waiting-queue order (tail = runs last).
+  void enqueueOrder(String id) {
+    if (state.queueOrder.contains(id)) return;
+    state = state.copyWith(
+      queueOrder: [...state.queueOrder, id],
+      jobs: sortJobs(state.jobs, [...state.queueOrder, id]),
+    );
+  }
+
+  /// Removes [id] from the waiting-queue order (job started / finished /
+  /// deleted / failed out of the queue).
+  void dequeueOrder(String id) {
+    if (!state.queueOrder.contains(id)) return;
+    final order = state.queueOrder.where((q) => q != id).toList();
+    state = state.copyWith(
+      queueOrder: order,
+      jobs: sortJobs(state.jobs, order),
+    );
+  }
+
+  /// Moves a queued job one step earlier (towards the head, runs sooner)
+  /// or later in the waiting queue. Only queued jobs can be reordered.
+  void moveQueued(String id, {required bool earlier}) {
+    final order = List<String>.from(state.queueOrder);
+    final i = order.indexOf(id);
+    if (i < 0) return;
+    final j = earlier ? i - 1 : i + 1;
+    if (j < 0 || j >= order.length) return;
+    final tmp = order[i];
+    order[i] = order[j];
+    order[j] = tmp;
+    state = state.copyWith(
+      queueOrder: order,
+      jobs: sortJobs(state.jobs, order),
+    );
+  }
+
   Future<void> deleteJob(VideoJob job) async {
     try {
       await _api.deleteJob(job.id);
     } catch (_) {}
+    dequeueOrder(job.id);
     state = state.copyWith(
       jobs: state.jobs.where((j) => j.id != job.id).toList(),
     );

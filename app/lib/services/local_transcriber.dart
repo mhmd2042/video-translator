@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:whisper_kit/whisper_kit.dart';
 
+import 'job_checkpoint.dart';
 import 'srt_timing.dart';
 
 class LocalSegment {
@@ -30,6 +31,14 @@ class LocalSegment {
     'end_ms': endMs,
     'speaker': speaker,
   };
+
+  factory LocalSegment.fromJson(Map<String, dynamic> json) => LocalSegment(
+    index: (json['id'] as num?)?.toInt() ?? 0,
+    startMs: (json['start_ms'] as num?)?.toInt() ?? 0,
+    endMs: (json['end_ms'] as num?)?.toInt() ?? 0,
+    text: json['text'] as String? ?? '',
+    speaker: json['speaker'] as String?,
+  );
 
   String get srtEntry {
     final prefix = speaker == null ? '' : '[$speaker] ';
@@ -154,6 +163,106 @@ class LocalTranscriber {
     // snapped to 0 even when the audio opens with silence/music — that is
     // why a subtitle used to appear before its audio was heard.
     return _fixTimings(segments, wavPath);
+  }
+
+  /// Chunked transcription: the only way to make pause/resume real.
+  ///
+  /// whisper_kit exposes no streaming/partial API and every transcribe()
+  /// call loads the model fresh in its own isolate, so a single call can
+  /// neither be paused nor resumed mid-way. This method instead splits the
+  /// WAV into [chunkSeconds]-long slices (default 60 s), transcribes one
+  /// slice at a time, and reports each finished slice through [onChunkDone]
+  /// so the caller can checkpoint it to disk. [shouldStop] is consulted
+  /// between slices; when it returns true the in-progress slice finishes
+  /// and a [ChunkedTranscriptionPaused] carrying all completed segments is
+  /// thrown. Resuming passes the saved segments back as [alreadyDone] with
+  /// [alreadyDoneUpToMs] and only the remaining slices are transcribed.
+  ///
+  /// Honest cost: one model load per slice, and a slice that straddles a
+  /// word boundary may split that word across two slices. If the WAV is
+  /// not 16-bit PCM this falls back to a single whole-file transcribe()
+  /// (no chunk resume for that file).
+  Future<List<LocalSegment>> transcribeChunked(
+    String wavPath, {
+    String language = 'auto',
+    int nProcessors = 4,
+    int chunkSeconds = 60,
+    List<LocalSegment> alreadyDone = const [],
+    int alreadyDoneUpToMs = 0,
+    void Function(int progress)? onProgress,
+    void Function(List<LocalSegment> done, int doneUpToMs)? onChunkDone,
+    bool Function()? shouldStop,
+  }) async {
+    final bytes = await File(wavPath).readAsBytes();
+    final info = WavChunker.parse(bytes);
+    if (info == null) {
+      // Not PCM16: cannot slice safely — fall back to whole-file.
+      return transcribe(
+        wavPath,
+        language: language,
+        nProcessors: nProcessors,
+        onProgress: onProgress,
+      );
+    }
+    final chunks = WavChunker.plan(info, chunkSeconds);
+    final totalMs = info.durationMs;
+    final done = List<LocalSegment>.from(alreadyDone);
+    var doneUpToMs = alreadyDoneUpToMs;
+    final dir = await getApplicationCacheDirectory();
+
+    Never pause() => throw ChunkedTranscriptionPaused(
+      [for (final s in done) s.toJson()],
+      doneUpToMs,
+    );
+
+    for (final chunk in chunks) {
+      if (chunk.endMs <= doneUpToMs) continue;
+      if (shouldStop != null && shouldStop()) pause();
+      final chunkPath =
+          '${dir.path}/chunk_${DateTime.now().millisecondsSinceEpoch}_${chunk.index}.wav';
+      await File(
+        chunkPath,
+      ).writeAsBytes(WavChunker.writeChunk(bytes, info, chunk));
+      try {
+        final segs = await transcribe(
+          chunkPath,
+          language: language,
+          nProcessors: nProcessors,
+          onProgress: (p) {
+            if (onProgress != null && totalMs > 0) {
+              final overall =
+                  (chunk.startMs +
+                          (chunk.endMs - chunk.startMs) * p ~/ 100) *
+                      100 ~/
+                      totalMs;
+              onProgress(overall.clamp(0, 100));
+            }
+          },
+        );
+        for (final s in segs) {
+          done.add(
+            LocalSegment(
+              index: done.length + 1,
+              startMs: s.startMs + chunk.startMs,
+              endMs: s.endMs + chunk.startMs,
+              text: s.text,
+              speaker: s.speaker,
+            ),
+          );
+        }
+        doneUpToMs = chunk.endMs;
+        onChunkDone?.call(List<LocalSegment>.unmodifiable(done), doneUpToMs);
+        if (shouldStop != null && shouldStop()) pause();
+      } finally {
+        try {
+          await File(chunkPath).delete();
+        } catch (_) {}
+        try {
+          await File('$chunkPath.progress').delete();
+        } catch (_) {}
+      }
+    }
+    return done;
   }
 
   /// Correct Whisper segment times against the actual audio:
