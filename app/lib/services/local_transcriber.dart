@@ -4,6 +4,8 @@ import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:whisper_kit/whisper_kit.dart';
 
+import 'srt_timing.dart';
+
 class LocalSegment {
   final int index;
   final int startMs;
@@ -87,7 +89,7 @@ class LocalTranscriber {
       isTranslate: false,
       isNoTimestamps: false,
       splitOnWord: false,
-      threads: 8,
+      threads: 4, // heat: 8 threads pinned all cores at 100% on Redmi
       nProcessors: nProcessors,
     );
 
@@ -147,7 +149,43 @@ class LocalTranscriber {
         ),
       );
     }
-    return segments;
+    // Timing correction (see srt_timing.dart): Whisper's segment starts
+    // systematically precede the speech, and the first segment is often
+    // snapped to 0 even when the audio opens with silence/music — that is
+    // why a subtitle used to appear before its audio was heard.
+    return _fixTimings(segments, wavPath);
+  }
+
+  /// Correct Whisper segment times against the actual audio:
+  /// drop "[Music]"-style markers, clamp the first subtitle to the
+  /// detected speech onset, delay every start by 350 ms, and enforce a
+  /// minimum duration with no overlaps.
+  List<LocalSegment> _fixTimings(
+    List<LocalSegment> segments,
+    String wavPath,
+  ) {
+    var onsetMs = 0;
+    try {
+      onsetMs = detectSpeechOnsetMs(File(wavPath).readAsBytesSync());
+    } catch (_) {
+      onsetMs = 0; // onset detection is best-effort; never block the job
+    }
+    final fixed = fixSegmentTimings(
+      segments
+          .map((s) => TimedText(s.startMs, s.endMs, s.text, s.speaker))
+          .toList(),
+      speechOnsetMs: onsetMs,
+    );
+    return [
+      for (var i = 0; i < fixed.length; i++)
+        LocalSegment(
+          index: i + 1,
+          startMs: fixed[i].startMs,
+          endMs: fixed[i].endMs,
+          text: fixed[i].text,
+          speaker: fixed[i].speaker,
+        ),
+    ];
   }
 
   static String? _speakerNumber(String id) {
