@@ -44,7 +44,7 @@ LOG_BUFFER = collections.deque(maxlen=600)
 SERVER_START = time.time()
 STATS = {"translations": 0, "segments": 0, "burns": 0, "downloads": 0, "errors": 0, "docs": 0}
 BURN_JOBS: dict = {}
-BURN_LOCK = threading.Lock()
+BURN_LOCK = threading.RLock()  # RLock: _jobs_save() runs inside locked sections
 BURN_PROCS: dict = {}
 
 # --- SSE (Server-Sent Events) for real-time job push ---
@@ -91,7 +91,98 @@ DOC_INPUTS_DIR.mkdir(parents=True, exist_ok=True)
 DOC_OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
 
 DOC_JOBS: dict = {}
-DOC_LOCK = threading.Lock()
+DOC_LOCK = threading.RLock()  # RLock: see BURN_LOCK
+
+# --- Job history persistence (Item 2) --------------------------------------
+# BURN_JOBS/DOC_JOBS used to live only in RAM: an S8 restart wiped the whole
+# history. They are now saved to jobs.json (atomic tmp+replace) on every
+# mutation and restored in main() before serving.
+JOBS_FILE = DATA_DIR / "jobs.json"
+_JOBS_SAVE_LOCK = threading.Lock()
+_jobs_last_save = 0.0
+_JOBS_KEEP = 200  # newest jobs kept per kind
+
+
+def _jobs_sanitize(job: dict) -> dict:
+    """Copy a job keeping only JSON-safe values. Manga 'pages' holds raw
+    image bytes (list of tuples) and is dropped: it cannot resume after a
+    restart, and the finished zip stays on disk under output_name."""
+    out = {}
+    for k, v in job.items():
+        if isinstance(v, (str, int, float, bool)) or v is None:
+            out[k] = v
+        elif isinstance(v, list) and all(
+            isinstance(x, (str, int, float, bool)) or x is None for x in v
+        ):
+            out[k] = list(v)
+        elif isinstance(v, dict):
+            try:
+                json.dumps(v)
+                out[k] = v
+            except (TypeError, ValueError):
+                pass
+        # anything else (bytes, tuples, ...) is dropped
+    return out
+
+
+def _jobs_save(force: bool = False) -> None:
+    """Persist both job dicts. Debounced to at most once per 2 s unless
+    force=True (terminal states: done/failed/canceled/deleted)."""
+    global _jobs_last_save
+    now = time.time()
+    if not force and now - _jobs_last_save < 2.0:
+        return
+    with _JOBS_SAVE_LOCK:
+        _jobs_last_save = time.time()
+        try:
+            with BURN_LOCK:
+                burns = {jid: _jobs_sanitize(j) for jid, j in BURN_JOBS.items()}
+            with DOC_LOCK:
+                docs = {jid: _jobs_sanitize(j) for jid, j in DOC_JOBS.items()}
+            for d in (burns, docs):
+                if len(d) > _JOBS_KEEP:
+                    keep = sorted(d.items(), key=lambda kv: kv[1].get("created_at", ""))[-_JOBS_KEEP:]
+                    d.clear()
+                    d.update(keep)
+            tmp = JOBS_FILE.with_suffix(".json.tmp")
+            tmp.write_text(
+                json.dumps({"burn": burns, "doc": docs}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            os.replace(tmp, JOBS_FILE)
+        except Exception as e:  # noqa: BLE001
+            LOG_BUFFER.append(f"{datetime_now()} jobs save failed: {e}")
+
+
+def _jobs_load() -> None:
+    """Restore job history at startup. Jobs interrupted by the restart
+    (burning/working/queued) are marked failed: the ffmpeg/doc worker is
+    gone and cannot resume, but the record + finished outputs stay."""
+    if not JOBS_FILE.exists():
+        return
+    try:
+        data = json.loads(JOBS_FILE.read_text(encoding="utf-8"))
+    except Exception as e:  # noqa: BLE001
+        LOG_BUFFER.append(f"{datetime_now()} jobs load failed: {e}")
+        return
+    for jid, job in (data.get("burn") or {}).items():
+        if job.get("status") == "burning":
+            job["status"] = "failed"
+            job["error"] = "أُعيد تشغيل الخادم أثناء الحرق — أعد إرسال الفيديو"
+            job["stage_message"] = "توقف بسبب إعادة تشغيل الخادم"
+            job["finished_at"] = datetime.now().isoformat()
+        BURN_JOBS[jid] = job
+    for jid, job in (data.get("doc") or {}).items():
+        if job.get("status") in ("working", "queued"):
+            job["status"] = "failed"
+            job["error"] = "أُعيد تشغيل الخادم أثناء المعالجة — أعد إرسال الملف"
+            job["stage_message"] = "توقف بسبب إعادة تشغيل الخادم"
+            job["finished_at"] = datetime.now().isoformat()
+        DOC_JOBS[jid] = job
+    LOG_BUFFER.append(
+        f"{datetime_now()} jobs restored: {len(BURN_JOBS)} burn + {len(DOC_JOBS)} doc"
+    )
+
 
 # --- Auto-cleanup: remove old uploads/outputs and trim cache every hour ---
 _MAX_FILE_AGE_S = 86400  # 24 hours
@@ -921,6 +1012,7 @@ def _doc_job_set(job_id, **kw):
     with DOC_LOCK:
         if job_id in DOC_JOBS:
             DOC_JOBS[job_id].update(kw)
+    _jobs_save(force=kw.get("status") in ("done", "failed"))
 
 
 def _run_doc_job(job_id, kind):
@@ -1359,6 +1451,7 @@ class Handler(BaseHTTPRequestHandler):
                 "created_at": now.isoformat(),
                 "finished_at": None,
             }
+        _jobs_save(force=True)
 
         def worker():
             try:
@@ -1374,6 +1467,7 @@ class Handler(BaseHTTPRequestHandler):
                             finished_at=datetime.now().isoformat(),
                         )
                         STATS["burns"] += 1
+                        _jobs_save(force=True)
                         try:
                             sse_broadcast("job-update", json.dumps(job, ensure_ascii=False))
                         except Exception:
@@ -1388,6 +1482,7 @@ class Handler(BaseHTTPRequestHandler):
                             finished_at=datetime.now().isoformat(),
                         )
                         self._record_error(f"burn {job_id}: {e}")
+                        _jobs_save(force=True)
                         try:
                             sse_broadcast("job-update", json.dumps(job, ensure_ascii=False))
                         except Exception:
@@ -1428,6 +1523,7 @@ class Handler(BaseHTTPRequestHandler):
                 "input_path": str(input_path), "input_format": ext[1:],
                 "created_at": datetime.now().isoformat(), "finished_at": None,
             }
+        _jobs_save(force=True)
         threading.Thread(target=_run_doc_job, args=(job_id, "novel"), daemon=True).start()
         return self._json(200, {"job_id": job_id, "status": "queued"})
 
@@ -1468,6 +1564,7 @@ class Handler(BaseHTTPRequestHandler):
                 "page_count": len(pages),
                 "created_at": datetime.now().isoformat(), "finished_at": None,
             }
+        _jobs_save(force=True)
         threading.Thread(target=_run_doc_job, args=(job_id, "manga"), daemon=True).start()
         return self._json(200, {"job_id": job_id, "status": "queued", "pages": len(pages)})
 
@@ -1487,6 +1584,7 @@ class Handler(BaseHTTPRequestHandler):
                 (DOC_OUTPUTS_DIR / (job.get("output_name") or "")).unlink(missing_ok=True)
             except Exception:  # noqa: BLE001
                 pass
+        _jobs_save(force=True)
         return self._json(200, {"ok": True})
 
     def _cancel_job(self, job_id: str):
@@ -1512,6 +1610,7 @@ class Handler(BaseHTTPRequestHandler):
             sse_broadcast("job-update", json.dumps(BURN_JOBS.get(job_id, {}), ensure_ascii=False))
         except Exception:
             pass
+        _jobs_save(force=True)
         return self._json(200, {"ok": True})
 
     def _delete_job(self, job_id: str):
@@ -1527,6 +1626,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
         _cleanup_job_files(job_id)
+        _jobs_save(force=True)
         return self._json(200, {"ok": True})
 
     def _sse_stream(self):
@@ -1679,6 +1779,7 @@ setInterval(refresh, 2000);
 
 def main():
     ThreadingHTTPServer.allow_reuse_address = True
+    _jobs_load()  # restore job history from jobs.json (Item 2)
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     print(f"S8 server listening on 0.0.0.0:{PORT}", flush=True)
     server.serve_forever()
