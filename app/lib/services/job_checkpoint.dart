@@ -43,6 +43,15 @@ class JobCheckpoint {
   final String filename;
   final String sourceLang;
   final String targetLang;
+
+  /// Item 3: all languages this job is translated into, primary first.
+  /// Kept in sync with [targetLang] (targetLangs[0] == targetLang).
+  final List<String> targetLangs;
+
+  /// Item 3: translations for the extra languages, per language:
+  /// {lang: {segmentId: text}}. The primary language stays in
+  /// [translations] (unchanged shape, used by the editor/preview/burn).
+  Map<String, Map<String, String>> translationsByLang;
   final String quality;
 
   /// Language detected from the transcript ('auto' source only).
@@ -67,6 +76,8 @@ class JobCheckpoint {
     required this.sourceLang,
     required this.targetLang,
     required this.quality,
+    List<String>? targetLangs,
+    Map<String, Map<String, String>>? translationsByLang,
     this.detectedLang = '',
     this.stage = 'start',
     this.wavPath,
@@ -76,7 +87,9 @@ class JobCheckpoint {
     this.progress = 0,
     this.transcribedUpToMs = 0,
     DateTime? updatedAt,
-  }) : segments = segments ?? [],
+  }) : targetLangs = targetLangs ?? [targetLang],
+       translationsByLang = translationsByLang ?? {},
+       segments = segments ?? [],
        translations = translations ?? {},
        updatedAt = updatedAt ?? DateTime.now();
 
@@ -86,6 +99,8 @@ class JobCheckpoint {
     'filename': filename,
     'sourceLang': sourceLang,
     'targetLang': targetLang,
+    'targetLangs': targetLangs,
+    'translationsByLang': translationsByLang,
     'quality': quality,
     'detectedLang': detectedLang,
     'stage': stage,
@@ -105,6 +120,18 @@ class JobCheckpoint {
       filename: json['filename'] as String? ?? '',
       sourceLang: json['sourceLang'] as String? ?? 'auto',
       targetLang: json['targetLang'] as String? ?? 'ar',
+      targetLangs: (json['targetLangs'] as List?)
+              ?.map((e) => e.toString())
+              .where((e) => e.isNotEmpty)
+              .toList() ??
+          [(json['targetLang'] as String? ?? 'ar')],
+      translationsByLang: (json['translationsByLang'] as Map?)?.map(
+            (k, v) => MapEntry(
+              k.toString(),
+              (v as Map).map((ik, iv) => MapEntry(ik.toString(), iv.toString())),
+            ),
+          ) ??
+          {},
       quality: json['quality'] as String? ?? 'fast',
       detectedLang: json['detectedLang'] as String? ?? '',
       stage: json['stage'] as String? ?? 'start',

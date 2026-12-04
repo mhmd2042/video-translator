@@ -3,6 +3,7 @@
 // glossary placeholder protection used by the translate stage.
 import 'package:flutter_test/flutter_test.dart';
 import 'package:video_translator/services/glossary.dart';
+import 'package:video_translator/services/job_checkpoint.dart';
 import 'package:video_translator/services/subtitle_format.dart';
 import 'package:video_translator/services/subtitle_style.dart';
 
@@ -122,6 +123,55 @@ void main() {
       final back = linesToCheckpoint(lines);
       expect(back.segments[1]['text'], 'World');
       expect(back.translations['2'], 'عالم');
+    });
+  });
+
+  group('Item 3: multi-language checkpoints', () {
+    test('JobCheckpoint keeps targetLangs + translationsByLang', () {
+      final cp = JobCheckpoint(
+        jobId: 'x1',
+        filePath: '/tmp/v.mp4',
+        filename: 'v.mp4',
+        sourceLang: 'en',
+        targetLang: 'ar',
+        targetLangs: ['ar', 'fr', 'es'],
+        quality: 'fast',
+        segments: [
+          {'id': 1, 'text': 'Hello', 'start_ms': 0, 'end_ms': 2000},
+        ],
+        translations: {'1': 'مرحبا'},
+        translationsByLang: {
+          'fr': {'1': 'Bonjour'},
+          'es': {'1': 'Hola'},
+        },
+      );
+      final restored = JobCheckpoint.fromJson(cp.toJson());
+      expect(restored.targetLangs, ['ar', 'fr', 'es']);
+      expect(restored.translationsByLang['fr'], {'1': 'Bonjour'});
+      expect(restored.translationsByLang['es'], {'1': 'Hola'});
+      expect(restored.translations, {'1': 'مرحبا'});
+      // Each language builds its own lines from the same segments.
+      final frLines = linesFromCheckpoint(
+        restored.segments,
+        restored.translationsByLang['fr']!,
+      );
+      expect(frLines.single.translated, 'Bonjour');
+      expect(frLines.single.original, 'Hello');
+    });
+
+    test('old checkpoints without the new fields default safely', () {
+      final restored = JobCheckpoint.fromJson({
+        'jobId': 'old1',
+        'filePath': '/tmp/v.mp4',
+        'filename': 'v.mp4',
+        'sourceLang': 'en',
+        'targetLang': 'ar',
+        'quality': 'fast',
+        'segments': [],
+        'translations': {},
+      });
+      expect(restored.targetLangs, ['ar']);
+      expect(restored.translationsByLang, isEmpty);
     });
   });
 

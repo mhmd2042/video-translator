@@ -48,6 +48,10 @@ class _QueueItem {
   final String filePath;
   final String sourceLang;
   final String targetLang;
+
+  /// Item 3: all languages to translate into, primary ([targetLang]) first.
+  final List<String> targetLangs;
+
   final String quality;
 
   /// Resume from the saved checkpoint instead of starting over.
@@ -59,8 +63,9 @@ class _QueueItem {
     required this.sourceLang,
     required this.targetLang,
     required this.quality,
+    List<String>? targetLangs,
     this.resumeFromCheckpoint = false,
-  });
+  }) : targetLangs = targetLangs ?? [targetLang];
 }
 
 class HomeScreen extends ConsumerStatefulWidget {
@@ -74,6 +79,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   String _sourceLang = 'auto';
   String _targetLang = 'ar';
   String _quality = 'fast';
+
+  /// Item 3: extra target languages (besides [_targetLang]) picked for the
+  /// next videos. They are translated from the same transcription, so
+  /// adding a language costs translation time only — never re-transcription.
+  final Set<String> _extraLangs = {};
 
   /// Waiting queue, head first. Processed strictly one at a time by
   /// [_pumpQueue]; the add button never blocks on it.
@@ -302,6 +312,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           filePath: f.path,
           sourceLang: _sourceLang,
           targetLang: _targetLang,
+          targetLangs: [_targetLang, ..._extraLangs],
           quality: _quality,
         ),
       );
@@ -401,6 +412,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       filename: item.filePath.split('/').last,
       sourceLang: item.sourceLang,
       targetLang: item.targetLang,
+      targetLangs: item.targetLangs,
       quality: item.quality,
     );
     final checkpoint = cp;
@@ -673,15 +685,40 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                       speaker: s.speaker,
                     ),
                 ];
-          final map = await api.translateBatch(
-            segments: sendSegments.map((s) => s.toJson()).toList(),
-            sourceLang: detectedLang,
-            targetLang: checkpoint.targetLang,
-          );
-          checkpoint.translations = {
-            for (final e in map.entries)
-              e.key.toString(): protector.restore(e.value),
-          };
+          // Item 3: several target languages are translated from the same
+          // transcription in one batch request (no re-transcription).
+          // A single language keeps the original translateBatch path.
+          if (checkpoint.targetLangs.length > 1) {
+            final byLang = await api.translateBatchMulti(
+              segments: sendSegments.map((s) => s.toJson()).toList(),
+              sourceLang: detectedLang,
+              targetLangs: checkpoint.targetLangs,
+            );
+            final primary =
+                byLang[checkpoint.targetLang] ?? <int, String>{};
+            checkpoint.translations = {
+              for (final e in primary.entries)
+                e.key.toString(): protector.restore(e.value),
+            };
+            checkpoint.translationsByLang = {
+              for (final lang in checkpoint.targetLangs)
+                if (lang != checkpoint.targetLang)
+                  lang: {
+                    for (final e in (byLang[lang] ?? <int, String>{}).entries)
+                      e.key.toString(): protector.restore(e.value),
+                  },
+            };
+          } else {
+            final map = await api.translateBatch(
+              segments: sendSegments.map((s) => s.toJson()).toList(),
+              sourceLang: detectedLang,
+              targetLang: checkpoint.targetLang,
+            );
+            checkpoint.translations = {
+              for (final e in map.entries)
+                e.key.toString(): protector.restore(e.value),
+            };
+          }
         } catch (e) {
           if (_isNetworkError(e)) {
             return await networkPause('انقطع الاتصال أثناء الترجمة: $e');
@@ -900,6 +937,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       _queue.insert(0, item);
     } else {
       String? filePath = job.filePath ?? _checkpoints[job.id]?.filePath;
+      List<String>? resumeLangs = _checkpoints[job.id]?.targetLangs;
       if (filePath == null) {
         try {
           final cp = await JobCheckpoint.load(
@@ -907,6 +945,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             job.id,
           );
           filePath = cp?.filePath;
+          resumeLangs = cp?.targetLangs;
           if (cp != null) _checkpoints[job.id] = cp;
         } catch (_) {}
       }
@@ -924,6 +963,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           filePath: filePath,
           sourceLang: job.sourceLang,
           targetLang: job.targetLang,
+          targetLangs: resumeLangs ?? [job.targetLang],
           quality: job.quality,
           resumeFromCheckpoint: true,
         ),
@@ -1024,10 +1064,15 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   /// Builds the SRT for a checkpoint from its segments + translations,
   /// honouring the current dual-language setting. Shared by the pipeline
   /// (stage 4) and the editor's save path, so both produce the same file.
-  String _buildSrtFromCheckpoint(JobCheckpoint checkpoint) {
+  /// Item 3: [lang] builds the SRT for an extra language instead of the
+  /// primary one (its translations come from translationsByLang).
+  String _buildSrtFromCheckpoint(JobCheckpoint checkpoint, {String? lang}) {
+    final translations = (lang != null && lang != checkpoint.targetLang)
+        ? (checkpoint.translationsByLang[lang] ?? <String, String>{})
+        : checkpoint.translations;
     final lines = linesFromCheckpoint(
       checkpoint.segments,
-      checkpoint.translations,
+      translations,
     );
     return buildSrt(
       lines,
@@ -1506,6 +1551,43 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 ),
               ),
             ),
+            // Item 3: extra target languages — translated from the same
+            // transcription, so they cost translation time only.
+            const SizedBox(height: AppSpacing.s2),
+            Text(
+              'لغات ترجمة إضافية (من نفس التفريغ)',
+              style: AppTextStyles.label.copyWith(
+                color: AppTextStyles.label.color ?? AppColors.textSecondary,
+              ),
+            ),
+            const SizedBox(height: 4),
+            Wrap(
+              spacing: 6,
+              runSpacing: 2,
+              children: [
+                for (final entry in langs.entries)
+                  if (entry.key != 'auto' && entry.key != _targetLang)
+                    FilterChip(
+                      label: Text(entry.value),
+                      selected: _extraLangs.contains(entry.key),
+                      onSelected: (on) => setState(
+                        () => on
+                            ? _extraLangs.add(entry.key)
+                            : _extraLangs.remove(entry.key),
+                      ),
+                    ),
+              ],
+            ),
+            if (_extraLangs.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(
+                  'ستُترجم إلى ${_extraLangs.length} ${_extraLangs.length == 1 ? 'لغة إضافية' : 'لغات إضافية'} إضافة إلى ${langs[_targetLang] ?? _targetLang} — المعاينة والتصدير متاحان لكل لغة.',
+                  style: AppTextStyles.bodySmall.copyWith(
+                    color: AppColors.textSecondary,
+                  ),
+                ),
+              ),
           ],
         ),
       ),

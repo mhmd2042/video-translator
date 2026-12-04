@@ -41,8 +41,30 @@ class _SubtitlePreviewScreenState extends State<SubtitlePreviewScreen> {
     'com.videotrans.video_translator/media',
   );
 
-  late final List<SubtitleLine> _lines;
+  late List<SubtitleLine> _lines;
   late SubtitleMode _mode;
+
+  /// Item 3: language shown in the preview/export. Defaults to the primary
+  /// target language; extra languages come from translationsByLang.
+  late String _previewLang;
+
+  List<String> get _availableLangs => [
+    widget.checkpoint.targetLang,
+    ...widget.checkpoint.translationsByLang.keys,
+  ];
+
+  void _rebuildLines() {
+    final translations = _previewLang == widget.checkpoint.targetLang
+        ? widget.checkpoint.translations
+        : (widget.checkpoint.translationsByLang[_previewLang] ??
+              <String, String>{});
+    _lines = linesFromCheckpoint(
+      widget.checkpoint.segments,
+      translations,
+    );
+    _activeLine = null;
+  }
+
   VideoPlayerController? _controller;
   bool _videoMissing = false;
   bool _initializing = true;
@@ -55,6 +77,7 @@ class _SubtitlePreviewScreenState extends State<SubtitlePreviewScreen> {
   @override
   void initState() {
     super.initState();
+    _previewLang = widget.checkpoint.targetLang;
     _lines = linesFromCheckpoint(
       widget.checkpoint.segments,
       widget.checkpoint.translations,
@@ -130,7 +153,7 @@ class _SubtitlePreviewScreenState extends State<SubtitlePreviewScreen> {
       SubtitleMode.original => 'original',
       SubtitleMode.dual => 'dual',
     };
-    return '${_baseName}_$suffix.${format.extension}';
+    return '${_baseName}_${_previewLang}_$suffix.${format.extension}';
   }
 
   Future<void> _export(SubtitleExportFormat format) async {
@@ -348,6 +371,41 @@ class _SubtitlePreviewScreenState extends State<SubtitlePreviewScreen> {
               ),
             ),
           ),
+          // Item 3: switch the previewed/exported language when this job
+          // was translated into several languages.
+          if (_availableLangs.length > 1) ...[
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                const Text('لغة العرض: '),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: DropdownButton<String>(
+                    value: _previewLang,
+                    isExpanded: true,
+                    items: [
+                      for (final lang in _availableLangs)
+                        DropdownMenuItem(
+                          value: lang,
+                          child: Text(
+                            lang == widget.checkpoint.targetLang
+                                ? '$lang (الأساسية)'
+                                : lang,
+                          ),
+                        ),
+                    ],
+                    onChanged: (v) {
+                      if (v == null) return;
+                      setState(() {
+                        _previewLang = v;
+                        _rebuildLines();
+                      });
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ],
         ],
       ),
     );

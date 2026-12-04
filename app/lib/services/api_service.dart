@@ -427,6 +427,56 @@ class ApiService {
     return result;
   }
 
+  /// Item 3: translate the same segments into several languages in one
+  /// request (POST /translate-batch with `target_langs`). One transcription
+  /// serves every language — no re-transcription. Returns
+  /// {lang: {segmentId: text}}. Timeout scales with the language count
+  /// (120 s per language) because the server translates sequentially.
+  Future<Map<String, Map<int, String>>> translateBatchMulti({
+    required List<Map<String, dynamic>> segments,
+    required String sourceLang,
+    required List<String> targetLangs,
+  }) async {
+    final res = await http
+        .post(
+          Uri.parse('$baseUrl/translate-batch'),
+          headers: {'Content-Type': 'application/json', ...authHeaders},
+          body: jsonEncode({
+            'source_lang': sourceLang,
+            'target_langs': targetLangs,
+            'segments': segments,
+          }),
+        )
+        .timeout(Duration(seconds: 120 * targetLangs.length));
+    if (res.statusCode == 401) {
+      throw Exception(
+        'غير مصرّح (401): تحقق من مفتاح الوصول في إعدادات الخادم',
+      );
+    }
+    if (res.statusCode == 429) {
+      final retry = res.headers['retry-after'];
+      throw Exception(
+        'Translation failed: 429${retry != null ? ' (retry after ${retry}s)' : ''}',
+      );
+    }
+    if (res.statusCode != 200) {
+      throw Exception('Translation failed: ${res.statusCode}');
+    }
+    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    final byLang = body['translations_by_lang'] as Map<String, dynamic>? ?? {};
+    final result = <String, Map<int, String>>{};
+    for (final entry in byLang.entries) {
+      final list = (entry.value as List).cast<Map<String, dynamic>>();
+      final map = <int, String>{};
+      for (final t in list) {
+        final id = (t['id'] as num?)?.toInt() ?? -1;
+        map[id] = t['text'] as String? ?? '';
+      }
+      result[entry.key] = map;
+    }
+    return result;
+  }
+
   /// Starts a burn. [subtitleStyle] (when set) is sent as the
   /// `subtitle_style` field so the server applies the user's font size /
   /// colour / outline / background / position via ffmpeg `force_style`.

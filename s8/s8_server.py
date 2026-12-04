@@ -1373,6 +1373,18 @@ class Handler(BaseHTTPRequestHandler):
             })
         return self._json(404, {"error": "not found"})
 
+def _translate_batch_multi(segments: list, src: str, langs: list) -> dict:
+    """Item 3: translate the same segments into each language in `langs`.
+
+    One transcription serves every language — no re-transcription.
+    Returns {lang: {segment_id: translated_text}}.
+    """
+    out: dict = {}
+    for lang in langs:
+        out[lang] = translate_segments(segments, src, lang)
+    return out
+
+
     def _translate_batch(self):
         body = self._read_json()
         if not body:
@@ -1382,11 +1394,24 @@ class Handler(BaseHTTPRequestHandler):
         segments = body.get("segments") or []
         if not isinstance(segments, list) or not segments:
             return self._json(400, {"error": "no segments"})
-        if not _acquire_translate_token():
-            # Tell the client how long to wait: one token refills every
-            # 1/8 s, so the bucket can serve again within ~1 s.
-            return self._json(429, {"error": "rate limited, try again shortly"},
-                              extra={"Retry-After": "1"})
+        # Item 3: optional multi-language request. target_langs wins
+        # when present; otherwise the legacy single target_lang applies.
+        raw_langs = body.get("target_langs")
+        if isinstance(raw_langs, list) and raw_langs:
+            target_langs = []
+            for _l in raw_langs:
+                _ls = str(_l or "").strip()
+                if _ls and _ls not in target_langs:
+                    target_langs.append(_ls)
+        else:
+            target_langs = [target_lang]
+        multi = len(target_langs) > 1 or isinstance(raw_langs, list)
+        for _ in target_langs:
+            if not _acquire_translate_token():
+                # Tell the client how long to wait: one token refills every
+                # 1/8 s, so the bucket can serve again within ~1 s.
+                return self._json(429, {"error": "rate limited, try again shortly"},
+                                  extra={"Retry-After": "1"})
         # H11: raw-segment dumps are OFF by default (RAW_EN_DUMP=1 to enable).
         # They store full video transcripts on the server disk.
         if RAW_EN_ENABLED:
@@ -1394,14 +1419,22 @@ class Handler(BaseHTTPRequestHandler):
             raw_path.write_text(json.dumps(segments, ensure_ascii=False, indent=1), encoding="utf-8")
             self.log_message("RAW-EN %d segments %s src=%s", len(segments), raw_path.name, source_lang)
         try:
-            translated = translate_segments(segments, source_lang, target_lang)
+            by_lang = _translate_batch_multi(segments, source_lang, target_langs)
             STATS["translations"] += 1
-            STATS["segments"] += len(translated)
+            STATS["segments"] += sum(len(t) for t in by_lang.values())
         except Exception as e:  # noqa: BLE001
             self._record_error(f"translate-batch: {e}")
             return self._json(502, {"error": str(e)})
-        results = [{"id": iid, "text": translated.get(iid, "")} for iid in translated]
-        return self._json(200, {"translations": results})
+        if not multi:
+            # Legacy single-language response (unchanged shape).
+            translated = by_lang[target_langs[0]]
+            results = [{"id": iid, "text": translated.get(iid, "")} for iid in translated]
+            return self._json(200, {"translations": results})
+        out = {
+            lang: [{"id": iid, "text": tr.get(iid, "")} for iid in tr]
+            for lang, tr in by_lang.items()
+        }
+        return self._json(200, {"translations_by_lang": out})
 
     def _burn(self):
         form = self._parse_multipart()
