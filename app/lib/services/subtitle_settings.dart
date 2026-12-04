@@ -13,6 +13,26 @@ class SubtitleSettingsStore {
   static const _dualKey = 'dual_subtitles';
   static const _glossaryKey = 'glossary';
 
+  /// Item 4: global subtitle timing shift in milliseconds, applied at
+  /// preview / export / burn time. Range -30000..+30000 (clamped).
+  static const _shiftKey = 'subtitle_timing_shift_ms';
+  static const int maxShiftMs = 30000;
+
+  static Future<int> loadShiftMs() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final v = prefs.getInt(_shiftKey) ?? 0;
+      return v.clamp(-maxShiftMs, maxShiftMs);
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  static Future<void> saveShiftMs(int ms) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(_shiftKey, ms.clamp(-maxShiftMs, maxShiftMs));
+  }
+
   static Future<SubtitleStyle> loadStyle() async {
     try {
       final prefs = await SharedPreferences.getInstance();

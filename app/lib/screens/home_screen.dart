@@ -131,6 +131,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   /// device at startup and reloaded after the settings screens close.
   SubtitleStyle _subtitleStyle = SubtitleStyle.defaults;
   bool _dualSubtitles = false;
+
+  /// Item 4: global timing shift (ms) applied at preview / export / burn.
+  int _timingShiftMs = 0;
   Glossary _glossary = const Glossary();
 
   /// Job ids whose checkpoint holds segments, i.e. jobs whose subtitles
@@ -164,6 +167,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   Future<void> _loadSubtitleSettings() async {
     _subtitleStyle = await SubtitleSettingsStore.loadStyle();
     _dualSubtitles = await SubtitleSettingsStore.loadDual();
+    _timingShiftMs = await SubtitleSettingsStore.loadShiftMs();
     _glossary = await SubtitleSettingsStore.loadGlossary();
     try {
       final cps = await JobCheckpoint.loadAll(await _checkpointDir());
@@ -1070,9 +1074,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     final translations = (lang != null && lang != checkpoint.targetLang)
         ? (checkpoint.translationsByLang[lang] ?? <String, String>{})
         : checkpoint.translations;
-    final lines = linesFromCheckpoint(
-      checkpoint.segments,
-      translations,
+    final lines = shiftLines(
+      linesFromCheckpoint(
+        checkpoint.segments,
+        translations,
+      ),
+      _timingShiftMs,
     );
     return buildSrt(
       lines,
@@ -1139,6 +1146,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           checkpoint: cp,
           style: _subtitleStyle,
           dual: _dualSubtitles,
+          shiftMs: _timingShiftMs,
         ),
       ),
     );
@@ -1152,6 +1160,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     );
     _subtitleStyle = await SubtitleSettingsStore.loadStyle();
     _dualSubtitles = await SubtitleSettingsStore.loadDual();
+    _timingShiftMs = await SubtitleSettingsStore.loadShiftMs();
     if (mounted) setState(() {});
   }
 

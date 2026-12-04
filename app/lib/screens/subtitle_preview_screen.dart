@@ -24,6 +24,7 @@ class SubtitlePreviewScreen extends StatefulWidget {
     required this.checkpoint,
     required this.style,
     required this.dual,
+    this.shiftMs = 0,
   });
 
   final JobCheckpoint checkpoint;
@@ -31,6 +32,10 @@ class SubtitlePreviewScreen extends StatefulWidget {
 
   /// Default dual-language mode (from settings).
   final bool dual;
+
+  /// Item 4: global timing shift (ms) applied to the previewed/exported
+  /// lines so the preview matches the burn.
+  final int shiftMs;
 
   @override
   State<SubtitlePreviewScreen> createState() => _SubtitlePreviewScreenState();
@@ -58,9 +63,12 @@ class _SubtitlePreviewScreenState extends State<SubtitlePreviewScreen> {
         ? widget.checkpoint.translations
         : (widget.checkpoint.translationsByLang[_previewLang] ??
               <String, String>{});
-    _lines = linesFromCheckpoint(
-      widget.checkpoint.segments,
-      translations,
+    _lines = shiftLines(
+      linesFromCheckpoint(
+        widget.checkpoint.segments,
+        translations,
+      ),
+      widget.shiftMs,
     );
     _activeLine = null;
   }
@@ -78,9 +86,12 @@ class _SubtitlePreviewScreenState extends State<SubtitlePreviewScreen> {
   void initState() {
     super.initState();
     _previewLang = widget.checkpoint.targetLang;
-    _lines = linesFromCheckpoint(
-      widget.checkpoint.segments,
-      widget.checkpoint.translations,
+    _lines = shiftLines(
+      linesFromCheckpoint(
+        widget.checkpoint.segments,
+        widget.checkpoint.translations,
+      ),
+      widget.shiftMs,
     );
     _mode = widget.dual ? SubtitleMode.dual : SubtitleMode.translated;
     _initVideo();

@@ -175,6 +175,59 @@ void main() {
     });
   });
 
+  group('Item 4: shiftLines', () {
+    List<SubtitleLine> sample() => [
+      const SubtitleLine(
+        index: 1,
+        startMs: 1000,
+        endMs: 3000,
+        original: 'Hello',
+        translated: 'مرحبا',
+      ),
+      const SubtitleLine(
+        index: 2,
+        startMs: 4000,
+        endMs: 6000,
+        original: 'World',
+        translated: 'عالم',
+      ),
+    ];
+
+    test('zero shift returns identical timings', () {
+      final out = shiftLines(sample(), 0);
+      expect(out[0].startMs, 1000);
+      expect(out[1].endMs, 6000);
+    });
+
+    test('positive shift delays every cue', () {
+      final out = shiftLines(sample(), 2000);
+      expect(out[0].startMs, 3000);
+      expect(out[0].endMs, 5000);
+      expect(out[1].startMs, 6000);
+    });
+
+    test('negative shift clamps the start at 0 and drops fully-past cues', () {
+      final out = shiftLines(sample(), -2500);
+      // First cue: 1000-2500 -> start clamped to 0, end 500 (kept).
+      expect(out.length, 2);
+      expect(out[0].startMs, 0);
+      expect(out[0].endMs, 500);
+      expect(out[1].startMs, 1500);
+      // A shift that pushes a cue entirely before 0 drops it.
+      final dropped = shiftLines(sample(), -5500);
+      expect(dropped.length, 1);
+      expect(dropped.single.index, 2);
+      expect(dropped.single.startMs, 0);
+      expect(dropped.single.endMs, 500);
+    });
+
+    test('shifted lines keep their text and order', () {
+      final out = shiftLines(sample(), 500);
+      expect(out.map((l) => l.translated).toList(), ['مرحبا', 'عالم']);
+      expect(out[0].startMs < out[1].startMs, isTrue);
+    });
+  });
+
   group('SubtitleEditor', () {
     test('edit text and timing', () {
       final ed = SubtitleEditor(sampleLines());

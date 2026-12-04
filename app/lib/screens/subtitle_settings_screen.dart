@@ -1,7 +1,9 @@
 // Subtitle appearance settings: font size, colour, outline, background
-// and position, plus the dual-language toggle. Everything is saved to
-// the device as soon as it changes and applies to the preview and to
-// the next burn (sent to the server as the `subtitle_style` burn field).
+// and position, plus the dual-language toggle and the global timing
+// shift (Item 4). Everything is saved to the device as soon as it changes
+// and applies to the preview and to the next burn (sent to the server as
+// the `subtitle_style` burn field; the shift is applied to the SRT lines
+// before they are sent).
 import 'package:flutter/material.dart';
 
 import '../services/subtitle_settings.dart';
@@ -19,6 +21,7 @@ class SubtitleSettingsScreen extends StatefulWidget {
 class _SubtitleSettingsScreenState extends State<SubtitleSettingsScreen> {
   SubtitleStyle _style = SubtitleStyle.defaults;
   bool _dual = false;
+  int _shiftMs = 0;
   bool _loading = true;
 
   static const _colors = <String, String>{
@@ -39,12 +42,25 @@ class _SubtitleSettingsScreenState extends State<SubtitleSettingsScreen> {
   Future<void> _load() async {
     final style = await SubtitleSettingsStore.loadStyle();
     final dual = await SubtitleSettingsStore.loadDual();
+    final shiftMs = await SubtitleSettingsStore.loadShiftMs();
     if (!mounted) return;
     setState(() {
       _style = style;
       _dual = dual;
+      _shiftMs = shiftMs;
       _loading = false;
     });
+  }
+
+  Future<void> _updateShift(int ms) async {
+    setState(() => _shiftMs = ms);
+    await SubtitleSettingsStore.saveShiftMs(ms);
+  }
+
+  String get _shiftLabel {
+    if (_shiftMs == 0) return 'بدون إزاحة';
+    final s = (_shiftMs.abs() / 1000).toStringAsFixed(1);
+    return _shiftMs > 0 ? '+$s ثانية (تأخير)' : '-$s ثانية (تقديم)';
   }
 
   Future<void> _updateStyle(SubtitleStyle style) async {
@@ -76,6 +92,37 @@ class _SubtitleSettingsScreenState extends State<SubtitleSettingsScreen> {
                   value: _dual,
                   onChanged: _updateDual,
                   contentPadding: EdgeInsets.zero,
+                ),
+                const Divider(),
+                _sectionTitle('إزاحة التوقيت العامة'),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        _shiftLabel,
+                        style: AppTextStyles.bodySmall,
+                      ),
+                    ),
+                    if (_shiftMs != 0)
+                      TextButton(
+                        onPressed: () => _updateShift(0),
+                        child: const Text('إعادة تعيين'),
+                      ),
+                  ],
+                ),
+                Slider(
+                  value: _shiftMs / 1000,
+                  min: -10,
+                  max: 10,
+                  divisions: 40,
+                  label: _shiftLabel,
+                  onChanged: (v) => _updateShift((v * 1000).round()),
+                ),
+                Text(
+                  'تُزاح كل الترجمة بهذا المقدار في المعاينة والتصدير والحرق القادم. لا تغيّر المقاطع المحفوظة — يمكنك تعديلها أو إلغاؤها في أي وقت.',
+                  style: AppTextStyles.bodySmall.copyWith(
+                    color: AppColors.textSecondary,
+                  ),
                 ),
                 const Divider(),
                 _sectionTitle('حجم الخط'),

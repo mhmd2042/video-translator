@@ -68,6 +68,28 @@ enum SubtitleMode {
   dual,
 }
 
+/// Item 4: shift every cue by [shiftMs] milliseconds (positive = later,
+/// negative = earlier). Cues shifted entirely before 0 are dropped; a
+/// start clamped to 0 keeps at least 500 ms of display. The segment data
+/// itself is never changed — the shift applies at preview / export / burn.
+List<SubtitleLine> shiftLines(List<SubtitleLine> lines, int shiftMs) {
+  if (shiftMs == 0) return List<SubtitleLine>.from(lines);
+  final out = <SubtitleLine>[];
+  for (final line in lines) {
+    final end = line.endMs + shiftMs;
+    if (end <= 0) continue; // shifted entirely before the video starts
+    var start = line.startMs + shiftMs;
+    if (start < 0) start = 0;
+    out.add(
+      line.copyWith(
+        startMs: start,
+        endMs: end > start ? end : start + 500,
+      ),
+    );
+  }
+  return out;
+}
+
 /// Builds the editor's working lines from checkpoint data.
 /// [segments] are the checkpoint segment maps (id/text/start_ms/end_ms/
 /// speaker); [translations] maps segment id (as string) -> translated text.
