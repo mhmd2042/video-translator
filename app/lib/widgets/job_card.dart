@@ -20,6 +20,7 @@ class JobCard extends StatelessWidget {
     this.onMoveLater,
     this.onEditSubtitles,
     this.onPreview,
+    this.onVideoOcr,
     this.queuePosition = 0,
     this.queueLength = 0,
   });
@@ -50,6 +51,10 @@ class JobCard extends StatelessWidget {
 
   /// Open the pre-burn preview + subtitle export for this job.
   final Future<void> Function(VideoJob)? onPreview;
+
+  /// Item 6: open the video-OCR screen for this job (reads burned-in
+  /// on-screen text and merges it into the subtitles).
+  final Future<void> Function(VideoJob)? onVideoOcr;
 
   /// 1-based position in the waiting queue (0 = not queued).
   final int queuePosition;
@@ -322,6 +327,18 @@ class JobCard extends StatelessWidget {
                     ),
                 ],
               ),
+              // Item 6: video OCR (burned-in on-screen text).
+              if (onVideoOcr != null) ...[
+                const SizedBox(height: AppSpacing.s2),
+                SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    onPressed: () => onVideoOcr!(job),
+                    icon: const Icon(Icons.text_fields, size: 18),
+                    label: const Text('قراءة نصوص الشاشة (OCR)'),
+                  ),
+                ),
+              ],
             ],
           ],
         ),

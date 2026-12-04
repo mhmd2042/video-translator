@@ -2,6 +2,7 @@
 // dual-language mode, subtitle style -> ffmpeg force_style, and the
 // glossary placeholder protection used by the translate stage.
 import 'package:flutter_test/flutter_test.dart';
+import 'package:video_translator/services/api_service.dart';
 import 'package:video_translator/services/glossary.dart';
 import 'package:video_translator/services/job_checkpoint.dart';
 import 'package:video_translator/services/subtitle_format.dart';
@@ -496,6 +497,26 @@ void main() {
       final protector = GlossaryProtector(const Glossary());
       expect(protector.protect('Hello world'), 'Hello world');
       expect(protector.restore('مرحبا'), 'مرحبا');
+    });
+  });
+
+  group('Item 6: OcrLine', () {
+    test('fromJson parses timed OCR segments', () {
+      final line = OcrLine.fromJson({
+        'start_ms': 6000,
+        'end_ms': 12000,
+        'text': 'SECOND TITLE',
+      });
+      expect(line.startMs, 6000);
+      expect(line.endMs, 12000);
+      expect(line.text, 'SECOND TITLE');
+    });
+
+    test('fromJson tolerates missing fields', () {
+      final line = OcrLine.fromJson({});
+      expect(line.startMs, 0);
+      expect(line.endMs, 0);
+      expect(line.text, '');
     });
   });
 }

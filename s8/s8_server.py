@@ -8,6 +8,7 @@ Implements the endpoints the on-device (hybrid) flow needs:
   GET  /outputs/{file}
   POST /translate-batch
   POST /burn
+  POST /video-ocr
 
 No external Python dependencies. ffmpeg (with libass) is invoked via subprocess.
 """
@@ -955,6 +956,103 @@ def translate_segments(segments: list, src: str, tgt: str, on_progress=None) -> 
 
 
 # ---------------------------------------------------------------------------
+# Video OCR (Item 6): read burned-in on-screen text with the Termux
+# Tesseract (already installed; same prep + tessdata resolution as
+# doc_translator._ocr_words). One frame every `interval_sec` seconds;
+# consecutive frames with identical text merge into one timed segment.
+# Runs synchronously: on the S8 a frame costs ~1-4 s of CPU, so the
+# caller caps frames (default 120) and uses a long timeout.
+# ---------------------------------------------------------------------------
+
+def _ocr_normalize(text: str) -> str:
+    return re.sub(r"\s+", " ", text or "").strip()
+
+
+def _ocr_merge(frames, interval_ms: int) -> list:
+    """frames: [(start_ms, raw_text)] in time order -> timed segments.
+
+    Consecutive frames with the same usable text merge into one segment;
+    a different/empty frame closes the open one. Text shorter than 3
+    chars or without any letter is ignored (noise / page numbers).
+    """
+    segs: list = []
+    cur = None
+    for start_ms, raw in frames:
+        text = _ocr_normalize(raw)
+        usable = len(text) >= 3 and bool(re.search(r"[^\W\d_]", text, re.UNICODE))
+        if usable and cur is not None and cur["text"] == text:
+            cur["end_ms"] = start_ms + interval_ms
+            continue
+        if cur is not None:
+            segs.append(cur)
+            cur = None
+        if usable:
+            cur = {"start_ms": start_ms, "end_ms": start_ms + interval_ms, "text": text}
+    if cur is not None:
+        segs.append(cur)
+    return segs
+
+
+def _ocr_frame_text(image_path: Path, langs: str) -> str:
+    """OCR one frame (plain text, psm 6 = uniform block of text)."""
+    from doc_translator import TESS_BIN, _tessdata_dir_for
+    from PIL import Image, ImageFilter, ImageOps
+
+    parts = [q for q in langs.split("+") if q.strip()]
+    if not parts:
+        raise RuntimeError("no OCR languages given")
+    dirs = {}
+    system_langs = None
+    for q in parts:
+        d = _tessdata_dir_for(q)
+        if d is None:
+            # Not in the Termux tessdata dirs: ask the system tesseract
+            # (a normal Linux install, e.g. the dev laptop) whether it
+            # has the language; "" means "use tesseract's built-in default".
+            if system_langs is None:
+                try:
+                    out = subprocess.run(
+                        [TESS_BIN, "--list-langs"],
+                        capture_output=True, text=True, timeout=30,
+                    )
+                    system_langs = set(out.stdout.split())
+                except Exception:  # noqa: BLE001
+                    system_langs = set()
+            if q not in system_langs:
+                raise RuntimeError(f"OCR language data missing on server: '{q}'")
+            dirs.setdefault("", []).append(q)
+        else:
+            dirs.setdefault(str(d), []).append(q)
+    if len(dirs) > 1:
+        raise RuntimeError("OCR languages must share one tessdata dir: " + langs)
+    tess_dir = next(iter(dirs))
+    prep = Image.open(image_path).convert("L")
+    w, h = prep.size
+    if w * h > 800_000:
+        scale = (800_000 / (w * h)) ** 0.5
+        prep = prep.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
+    prep = ImageOps.autocontrast(prep, cutoff=2)
+    prep = prep.filter(ImageFilter.SHARPEN).convert("RGB")
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+        tmp_name = tmp.name
+    prep.save(tmp_name)
+    try:
+        env = dict(os.environ)
+        if tess_dir:
+            env["TESSDATA_PREFIX"] = tess_dir
+        cmd = [TESS_BIN, tmp_name, "stdout", "-l", "+".join(parts), "--psm", "6"]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=env)
+        if proc.returncode != 0:
+            raise RuntimeError(f"tesseract failed: {(proc.stderr or '').strip()[:200]}")
+        return proc.stdout or ""
+    finally:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
 # ffmpeg burn
 # ---------------------------------------------------------------------------
 
@@ -1316,7 +1414,7 @@ class Handler(BaseHTTPRequestHandler):
             _clen = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             _clen = 0
-        _limit = MAX_VIDEO_UPLOAD_BYTES if path in ("/burn", "/translate-novel", "/translate-manga") else MAX_TEXT_BODY_BYTES
+        _limit = MAX_VIDEO_UPLOAD_BYTES if path in ("/burn", "/translate-novel", "/translate-manga", "/video-ocr") else MAX_TEXT_BODY_BYTES
         if _clen > _limit:
             return self._json(413, {"error": "request too large", "limit_bytes": _limit})
         if not self._authorized():
@@ -1353,6 +1451,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"key_set": bool(key), "key_preview": f"{key[:6]}...{key[-4:]}" if key else ""})
         if path == "/burn":
             return self._burn()
+        if path == "/video-ocr":
+            return self._video_ocr()
         if path.startswith("/jobs/") and path.endswith("/cancel"):
             job_id = path.split("/")[2]
             return self._cancel_job(job_id)
@@ -1372,6 +1472,64 @@ class Handler(BaseHTTPRequestHandler):
                 "detail": "use on-device transcription, then POST /translate-batch and POST /burn",
             })
         return self._json(404, {"error": "not found"})
+
+    def _video_ocr(self):
+        """Item 6: POST /video-ocr (multipart: video file + fields
+        interval_sec, langs, max_frames). Returns timed on-screen-text
+        segments: {"segments": [{start_ms, end_ms, text}], ...}."""
+        form = self._parse_multipart()
+        if not form:
+            return self._json(400, {"error": "invalid multipart"})
+        files = form["files"]
+        if not files:
+            return self._json(400, {"error": "no file"})
+        try:
+            interval = float(form["fields"].get("interval_sec") or 3)
+        except ValueError:
+            interval = 3
+        interval = min(10.0, max(1.0, interval))
+        try:
+            max_frames = int(form["fields"].get("max_frames") or 120)
+        except ValueError:
+            max_frames = 120
+        max_frames = min(400, max(10, max_frames))
+        langs = str(form["fields"].get("langs") or "eng").strip() or "eng"
+        video = files[0]
+        ext = os.path.splitext(_safe_name(video["filename"]))[1] or ".mp4"
+        job_id = uuid.uuid4().hex[:12]
+        video_path = UPLOADS_DIR / f"ocr_{job_id}{ext}"
+        video_path.write_bytes(video["data"])
+        tmpdir = Path(tempfile.mkdtemp(prefix=f"ocr_{job_id}_"))
+        try:
+            cmd = [FFMPEG, "-y", "-v", "error", "-i", str(video_path),
+                   "-vf", f"fps=1/{interval}", "-frames:v", str(max_frames),
+                   str(tmpdir / "f%04d.png")]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            if proc.returncode != 0:
+                return self._json(502, {"error": f"ffmpeg frame extract failed: {(proc.stderr or '').strip()[:200]}"})
+            frames = sorted(tmpdir.glob("f*.png"))
+            if not frames:
+                return self._json(200, {"segments": [], "frames": 0, "interval_sec": interval})
+            interval_ms = int(interval * 1000)
+            timed = []
+            for i, fp in enumerate(frames):
+                try:
+                    text = _ocr_frame_text(fp, langs)
+                except Exception as e:  # noqa: BLE001
+                    LOG_BUFFER.append(f"{datetime_now()} ocr frame {i} failed: {e}")
+                    text = ""
+                timed.append((i * interval_ms, text))
+            segments = _ocr_merge(timed, interval_ms)
+            return self._json(200, {"segments": segments, "frames": len(frames), "interval_sec": interval})
+        except Exception as e:  # noqa: BLE001
+            self._record_error(f"video-ocr: {e}")
+            return self._json(502, {"error": str(e)[:300]})
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            try:
+                video_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 def _translate_batch_multi(segments: list, src: str, langs: list) -> dict:
     """Item 3: translate the same segments into each language in `langs`.

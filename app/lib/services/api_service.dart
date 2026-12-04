@@ -14,6 +14,25 @@ import '../services/subtitle_style.dart';
 
 enum ConnectionStatus { connected, connecting, offline, error }
 
+/// Item 6: one timed on-screen-text line read by the server's Tesseract.
+class OcrLine {
+  final int startMs;
+  final int endMs;
+  final String text;
+
+  const OcrLine({
+    required this.startMs,
+    required this.endMs,
+    required this.text,
+  });
+
+  factory OcrLine.fromJson(Map<String, dynamic> json) => OcrLine(
+    startMs: (json['start_ms'] as num?)?.toInt() ?? 0,
+    endMs: (json['end_ms'] as num?)?.toInt() ?? 0,
+    text: json['text'] as String? ?? '',
+  );
+}
+
 class ApiService {
   ApiService({String? baseUrl}) : baseUrl = baseUrl ?? '';
 
@@ -475,6 +494,45 @@ class ApiService {
       result[entry.key] = map;
     }
     return result;
+  }
+
+  /// Item 6: read burned-in on-screen text (captions / titles) with the
+  /// server's Tesseract. [langs] is a tesseract list like 'eng+ara'.
+  /// Returns timed OCR lines. Timeout is 10 minutes: on the S8 a frame
+  /// costs ~1-4 s of CPU, so a long video is slow by nature.
+  Future<List<OcrLine>> videoOcr({
+    required File video,
+    required String langs,
+    double intervalSec = 3,
+    int maxFrames = 120,
+  }) async {
+    final uri = Uri.parse('$baseUrl/video-ocr');
+    final req = http.MultipartRequest('POST', uri)
+      ..headers.addAll(authHeaders)
+      ..fields['interval_sec'] = intervalSec.toString()
+      ..fields['langs'] = langs
+      ..fields['max_frames'] = maxFrames.toString();
+    req.files.add(
+      await http.MultipartFile.fromPath(
+        'video',
+        video.path,
+        filename: video.uri.pathSegments.last,
+      ),
+    );
+    final streamed = await req.send().timeout(const Duration(seconds: 600));
+    final res = await http.Response.fromStream(streamed);
+    if (res.statusCode == 401) {
+      throw Exception(
+        'غير مصرّح (401): تحقق من مفتاح الوصول في إعدادات الخادم',
+      );
+    }
+    if (res.statusCode != 200) {
+      throw Exception('Video OCR failed: ${res.statusCode} ${res.body}');
+    }
+    final body = jsonDecode(res.body) as Map<String, dynamic>;
+    final list = (body['segments'] as List? ?? [])
+        .cast<Map<String, dynamic>>();
+    return list.map(OcrLine.fromJson).toList();
   }
 
   /// Starts a burn. [subtitleStyle] (when set) is sent as the

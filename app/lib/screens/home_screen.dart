@@ -31,6 +31,7 @@ import 'glossary_screen.dart';
 import 'subtitle_editor_screen.dart';
 import 'subtitle_preview_screen.dart';
 import 'subtitle_settings_screen.dart';
+import 'video_ocr_screen.dart';
 
 /// Outcome of one [_runJob] execution, decided by the queue pump.
 enum _JobOutcome { done, failed, canceled, paused, networkPaused }
@@ -1160,6 +1161,39 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     );
   }
 
+  /// Opens the video-OCR screen for [job] (reads burned-in on-screen
+  /// text and merges it into the subtitles). After merging, the
+  /// in-memory checkpoint is refreshed like the editor's save path.
+  Future<void> _openVideoOcr(VideoJob job) async {
+    final cp = await _loadCheckpoint(job.id);
+    if (cp == null || cp.segments.isEmpty) {
+      _showSnack('لا توجد ترجمة بعد — أكمل تفريغ الفيديو أولاً');
+      return;
+    }
+    if (!File(cp.filePath).existsSync()) {
+      _showSnack('الملف الأصلي غير موجود على الجهاز');
+      return;
+    }
+    if (!mounted) return;
+    final dir = await _checkpointDir();
+    if (!mounted) return;
+    final updated = await Navigator.push<JobCheckpoint>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => VideoOcrScreen(
+          checkpoint: cp,
+          checkpointDir: dir,
+        ),
+      ),
+    );
+    if (updated != null) {
+      _checkpoints[job.id] = updated;
+      _editableJobIds.add(job.id);
+      if (mounted) setState(() {});
+      _showSnack('تمت إضافة أسطر نصوص الشاشة وترجمتها');
+    }
+  }
+
   /// Opens the subtitle appearance settings; reloads them on return.
   Future<void> _openSubtitleSettings() async {
     await Navigator.push(
@@ -1728,6 +1762,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 : null,
             onPreview: _editableJobIds.contains(jobsState.jobs[i].id)
                 ? _openSubtitlePreview
+                : null,
+            onVideoOcr: _editableJobIds.contains(jobsState.jobs[i].id)
+                ? _openVideoOcr
                 : null,
             onMoveEarlier: (job) => _moveQueued(job, earlier: true),
             onMoveLater: (job) => _moveQueued(job, earlier: false),
