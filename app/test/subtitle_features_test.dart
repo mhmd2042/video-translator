@@ -6,6 +6,7 @@ import 'package:video_translator/services/api_service.dart';
 import 'package:video_translator/services/filler_words.dart';
 import 'package:video_translator/services/glossary.dart';
 import 'package:video_translator/services/local_transcriber.dart';
+import 'package:whisper_kit/whisper_kit.dart';
 import 'package:video_translator/services/job_checkpoint.dart';
 import 'package:video_translator/services/subtitle_format.dart';
 import 'package:video_translator/services/subtitle_style.dart';
@@ -563,6 +564,52 @@ void main() {
       expect(cleaned[1].text, 'world');
       expect(cleaned[1].index, 2);
       expect(cleaned[1].startMs, 2000);
+    });
+  });
+
+  group('Item 8: Whisper small model selection', () {
+    test('fast maps to base', () {
+      expect(
+        LocalTranscriber.modelForQuality('fast', true),
+        WhisperModel.baseEnQ8,
+      );
+      expect(
+        LocalTranscriber.modelForQuality('fast', false),
+        WhisperModel.base,
+      );
+      expect(LocalTranscriber.processorsForQuality('fast'), 4);
+    });
+
+    test('balanced maps to small for every language', () {
+      expect(
+        LocalTranscriber.modelForQuality('balanced', true),
+        WhisperModel.small,
+      );
+      expect(
+        LocalTranscriber.modelForQuality('balanced', false),
+        WhisperModel.small,
+      );
+      expect(LocalTranscriber.processorsForQuality('balanced'), 2);
+    });
+
+    test('pro maps to medium', () {
+      expect(
+        LocalTranscriber.modelForQuality('pro', true),
+        WhisperModel.mediumEnQ8,
+      );
+      expect(
+        LocalTranscriber.modelForQuality('pro', false),
+        WhisperModel.medium,
+      );
+      expect(LocalTranscriber.processorsForQuality('pro'), 1);
+    });
+
+    test('unknown quality falls back to fast', () {
+      expect(
+        LocalTranscriber.modelForQuality('weird', true),
+        WhisperModel.baseEnQ8,
+      );
+      expect(LocalTranscriber.processorsForQuality('weird'), 4);
     });
   });
 }

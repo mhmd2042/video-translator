@@ -8,7 +8,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:whisper_kit/whisper_kit.dart';
 
 import '../models/video_job.dart';
 import '../providers/providers.dart';
@@ -607,17 +606,13 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         // transcript (and therefore the translation) is garbage.
         final isEnglish =
             checkpoint.sourceLang == 'en' || checkpoint.sourceLang == 'auto';
-        final model = isEnglish
-            ? (checkpoint.quality == 'pro'
-                  ? WhisperModel.mediumEnQ8
-                  : WhisperModel.baseEnQ8)
-            : (checkpoint.quality == 'pro'
-                  ? WhisperModel.medium
-                  : WhisperModel.base);
+        final model = LocalTranscriber.modelForQuality(
+          checkpoint.quality,
+          isEnglish,
+        );
         final whisperLang = checkpoint.sourceLang == 'auto'
             ? 'en'
             : checkpoint.sourceLang;
-        final isPro = checkpoint.quality == 'pro';
         final transcriber = LocalTranscriber(model: model);
         final already = [
           for (final m in checkpoint.segments) LocalSegment.fromJson(m),
@@ -627,7 +622,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           segments = await transcriber.transcribeChunked(
             checkpoint.wavPath!,
             language: whisperLang,
-            nProcessors: isPro ? 1 : 4,
+            nProcessors: LocalTranscriber.processorsForQuality(
+              checkpoint.quality,
+            ),
             alreadyDone: already,
             alreadyDoneUpToMs: checkpoint.transcribedUpToMs,
             onProgress: (p) {
@@ -1607,6 +1604,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             SegmentedButton<String>(
               segments: const [
                 ButtonSegment(value: 'fast', label: Text('سريع')),
+                ButtonSegment(value: 'balanced', label: Text('متوازن')),
                 ButtonSegment(value: 'pro', label: Text('احترافي')),
               ],
               selected: {_quality},
@@ -1620,6 +1618,16 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 ),
               ),
             ),
+            if (_quality == 'balanced')
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(
+                  'متوازن: دقة أعلى من السريع وأسرع وأبرد من الاحترافي. النموذج الوسط (~466 م.ب) يُنزَّل مرة واحدة عند أول استخدام إن لم يكن موجوداً.',
+                  style: AppTextStyles.bodySmall.copyWith(
+                    color: AppColors.textSecondary,
+                  ),
+                ),
+              ),
             // Item 3: extra target languages — translated from the same
             // transcription, so they cost translation time only.
             const SizedBox(height: AppSpacing.s2),

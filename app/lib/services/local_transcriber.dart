@@ -68,6 +68,37 @@ class LocalTranscriber {
   LocalTranscriber({WhisperModel model = WhisperModel.base})
     : _whisper = Whisper(model: model);
 
+  /// Item 8: pick the whisper_kit model for a quality setting.
+  /// 'fast' = base, 'balanced' = small, 'pro' = medium. English-only
+  /// (*EnQ8) variants are used for English/auto sources when they exist
+  /// in whisper_kit 0.3.1 — there is no smallEnQ8, so 'balanced' always
+  /// uses the multilingual small model (works for English too).
+  /// Unknown quality values fall back to 'fast'.
+  static WhisperModel modelForQuality(String quality, bool isEnglish) {
+    switch (quality) {
+      case 'pro':
+        return isEnglish ? WhisperModel.mediumEnQ8 : WhisperModel.medium;
+      case 'balanced':
+        return WhisperModel.small;
+      default:
+        return isEnglish ? WhisperModel.baseEnQ8 : WhisperModel.base;
+    }
+  }
+
+  /// Threads per quality: base is light (4), small is ~4x base compute
+  /// (2 threads: a middle ground for heat), medium is heavy (1 thread
+  /// keeps the phone from overheating).
+  static int processorsForQuality(String quality) {
+    switch (quality) {
+      case 'pro':
+        return 1;
+      case 'balanced':
+        return 2;
+      default:
+        return 4;
+    }
+  }
+
   /// Extracts mono 16 kHz PCM WAV from a video using the Android MediaCodec.
   static Future<String> extractAudioWav(String videoPath) async {
     final dir = await getApplicationCacheDirectory();
