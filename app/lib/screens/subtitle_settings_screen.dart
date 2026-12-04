@@ -22,6 +22,7 @@ class _SubtitleSettingsScreenState extends State<SubtitleSettingsScreen> {
   SubtitleStyle _style = SubtitleStyle.defaults;
   bool _dual = false;
   bool _showSpeakers = true;
+  bool _removeFillers = true;
   int _shiftMs = 0;
   bool _loading = true;
 
@@ -44,12 +45,14 @@ class _SubtitleSettingsScreenState extends State<SubtitleSettingsScreen> {
     final style = await SubtitleSettingsStore.loadStyle();
     final dual = await SubtitleSettingsStore.loadDual();
     final showSpeakers = await SubtitleSettingsStore.loadShowSpeakers();
+    final removeFillers = await SubtitleSettingsStore.loadRemoveFillers();
     final shiftMs = await SubtitleSettingsStore.loadShiftMs();
     if (!mounted) return;
     setState(() {
       _style = style;
       _dual = dual;
       _showSpeakers = showSpeakers;
+      _removeFillers = removeFillers;
       _shiftMs = shiftMs;
       _loading = false;
     });
@@ -58,6 +61,11 @@ class _SubtitleSettingsScreenState extends State<SubtitleSettingsScreen> {
   Future<void> _updateShowSpeakers(bool show) async {
     setState(() => _showSpeakers = show);
     await SubtitleSettingsStore.saveShowSpeakers(show);
+  }
+
+  Future<void> _updateRemoveFillers(bool remove) async {
+    setState(() => _removeFillers = remove);
+    await SubtitleSettingsStore.saveRemoveFillers(remove);
   }
 
   Future<void> _updateShift(int ms) async {
@@ -108,6 +116,15 @@ class _SubtitleSettingsScreenState extends State<SubtitleSettingsScreen> {
                   ),
                   value: _showSpeakers,
                   onChanged: _updateShowSpeakers,
+                  contentPadding: EdgeInsets.zero,
+                ),
+                SwitchListTile(
+                  title: const Text('إزالة كلمات الحشو'),
+                  subtitle: const Text(
+                    'يحذف أصوات التردد مثل um وuh و«إممم» من التفريغ قبل الترجمة، فلا تظهر في الترجمة. يسري على التفريغات الجديدة فقط.',
+                  ),
+                  value: _removeFillers,
+                  onChanged: _updateRemoveFillers,
                   contentPadding: EdgeInsets.zero,
                 ),
                 const Divider(),

@@ -79,6 +79,20 @@ class SubtitleSettingsStore {
     await prefs.setBool(_showSpeakersKey, show);
   }
 
+  /// Item 7: strip hesitation sounds ("um", "إممم"...) from the transcript
+  /// before translation. On by default; applies to new transcriptions.
+  static const _removeFillersKey = 'remove_filler_words';
+
+  static Future<bool> loadRemoveFillers() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(_removeFillersKey) ?? true;
+  }
+
+  static Future<void> saveRemoveFillers(bool remove) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_removeFillersKey, remove);
+  }
+
   static Future<Glossary> loadGlossary() async {
     try {
       final prefs = await SharedPreferences.getInstance();

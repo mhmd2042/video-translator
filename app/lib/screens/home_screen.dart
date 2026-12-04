@@ -13,6 +13,7 @@ import 'package:whisper_kit/whisper_kit.dart';
 import '../models/video_job.dart';
 import '../providers/providers.dart';
 import '../services/api_service.dart';
+import '../services/filler_words.dart';
 import '../services/foreground_service.dart';
 import '../services/glossary.dart';
 import '../services/job_checkpoint.dart';
@@ -139,6 +140,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   /// Item 5: whether the `[1]` speaker prefix is shown in preview /
   /// export / burn.
   bool _showSpeakers = true;
+
+  /// Item 7: strip hesitation sounds from the transcript before
+  /// translation (toggleable in the subtitle settings).
+  bool _removeFillers = true;
   Glossary _glossary = const Glossary();
 
   /// Job ids whose checkpoint holds segments, i.e. jobs whose subtitles
@@ -173,6 +178,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     _subtitleStyle = await SubtitleSettingsStore.loadStyle();
     _dualSubtitles = await SubtitleSettingsStore.loadDual();
     _showSpeakers = await SubtitleSettingsStore.loadShowSpeakers();
+    _removeFillers = await SubtitleSettingsStore.loadRemoveFillers();
     _timingShiftMs = await SubtitleSettingsStore.loadShiftMs();
     _glossary = await SubtitleSettingsStore.loadGlossary();
     try {
@@ -646,6 +652,16 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         }
         if (segments.isEmpty) {
           throw Exception('لم يُعثر على كلام في الفيديو');
+        }
+        // Item 7: strip hesitation sounds from the transcript before
+        // translation (toggleable in the subtitle settings; new
+        // transcriptions only — already-saved checkpoints keep their text).
+        if (_removeFillers) {
+          final cleaned = cleanFillerSegments(
+            segments,
+            checkpoint.sourceLang,
+          );
+          if (cleaned.isNotEmpty) segments = cleaned;
         }
         checkpoint.segments = [for (final s in segments) s.toJson()];
         checkpoint.stage = 'transcribed';
@@ -1203,6 +1219,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     _subtitleStyle = await SubtitleSettingsStore.loadStyle();
     _dualSubtitles = await SubtitleSettingsStore.loadDual();
     _showSpeakers = await SubtitleSettingsStore.loadShowSpeakers();
+    _removeFillers = await SubtitleSettingsStore.loadRemoveFillers();
     _timingShiftMs = await SubtitleSettingsStore.loadShiftMs();
     if (mounted) setState(() {});
   }

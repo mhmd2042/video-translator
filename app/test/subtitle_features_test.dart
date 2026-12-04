@@ -3,7 +3,9 @@
 // glossary placeholder protection used by the translate stage.
 import 'package:flutter_test/flutter_test.dart';
 import 'package:video_translator/services/api_service.dart';
+import 'package:video_translator/services/filler_words.dart';
 import 'package:video_translator/services/glossary.dart';
+import 'package:video_translator/services/local_transcriber.dart';
 import 'package:video_translator/services/job_checkpoint.dart';
 import 'package:video_translator/services/subtitle_format.dart';
 import 'package:video_translator/services/subtitle_style.dart';
@@ -517,6 +519,50 @@ void main() {
       expect(line.startMs, 0);
       expect(line.endMs, 0);
       expect(line.text, '');
+    });
+  });
+
+  group('Item 7: filler removal', () {
+    test('removes English hesitation sounds', () {
+      expect(
+        removeFillers('Well um, this is uh a test', 'en'),
+        'Well, this is a test',
+      );
+      expect(removeFillers('Um hello there', 'en'), 'hello there');
+      expect(removeFillers('um', 'en'), '');
+    });
+
+    test('does not match fillers inside other words', () {
+      expect(removeFillers('umbrella man', 'en'), 'umbrella man');
+      expect(removeFillers('hmm hmm', 'en'), '');
+    });
+
+    test('is case-insensitive for Latin fillers', () {
+      expect(removeFillers('UM, hello UH', 'en'), 'hello');
+    });
+
+    test('removes Arabic hesitation sounds', () {
+      expect(removeFillers('يعني إممم هذا اختبار', 'ar'), 'يعني هذا اختبار');
+      expect(removeFillers('آه، مرحبا', 'ar'), 'مرحبا');
+    });
+
+    test('auto language removes both Latin and Arabic fillers', () {
+      expect(removeFillers('um مرحبا إممم', 'auto'), 'مرحبا');
+    });
+
+    test('cleanFillerSegments drops empty segments and renumbers', () {
+      final segs = [
+        LocalSegment(index: 1, startMs: 0, endMs: 1000, text: 'Hello um'),
+        LocalSegment(index: 2, startMs: 1000, endMs: 2000, text: 'um uh'),
+        LocalSegment(index: 3, startMs: 2000, endMs: 3000, text: 'world'),
+      ];
+      final cleaned = cleanFillerSegments(segs, 'en');
+      expect(cleaned.length, 2);
+      expect(cleaned[0].text, 'Hello');
+      expect(cleaned[0].index, 1);
+      expect(cleaned[1].text, 'world');
+      expect(cleaned[1].index, 2);
+      expect(cleaned[1].startMs, 2000);
     });
   });
 }
