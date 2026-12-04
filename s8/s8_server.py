@@ -583,8 +583,10 @@ def _translate_all(text: str, src: str, tgt: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# DeepL API Free (api-free.deepl.com, ~500K chars/month, works from blocked IPs).
-# Key: env DEEPL_API_KEY or a file "<DATA_DIR>/deepl.key" (one line).
+# DeepL API Developer free tier: 1,000,000 chars TOTAL (non-renewing).
+# Free keys end in ":fx" and use api-free.deepl.com; paid keys (no ":fx")
+# use api.deepl.com. Key: env DEEPL_API_KEY or a file "<DATA_DIR>/deepl.key"
+# (one line), or POST /set-deepl-key. See GET /deepl-usage for quota left.
 # ---------------------------------------------------------------------------
 
 _deepl_key: str = os.environ.get("DEEPL_API_KEY", "").strip()
@@ -618,6 +620,12 @@ def _deepl_set_key(key: str) -> None:
 _DEEPL_PACE = 1.2  # API Free is strict about rate limits
 
 
+def _deepl_host(key: str) -> str:
+    # Free keys end in ":fx" -> api-free.deepl.com; paid keys -> api.deepl.com.
+    # (Paid tier is not used yet; this only keeps the host correct.)
+    return "api-free.deepl.com" if key.endswith(":fx") else "api.deepl.com"
+
+
 def _translate_deepl(text: str, src: str, tgt: str) -> str:
     global _deepl_last
     key = _deepl_api_key()
@@ -633,7 +641,7 @@ def _translate_deepl(text: str, src: str, tgt: str) -> str:
         form_dict["source_lang"] = src
     form = urllib.parse.urlencode(form_dict).encode("utf-8")
     req = urllib.request.Request(
-        "https://api-free.deepl.com/v2/translate",
+        f"https://{_deepl_host(key)}/v2/translate",
         data=form,
         headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": "Mozilla/5.0"},
     )
@@ -643,6 +651,24 @@ def _translate_deepl(text: str, src: str, tgt: str) -> str:
     if not trs:
         raise RuntimeError(f"DeepL فشل: {data}")
     return (trs[0].get("text") or "").strip()
+
+
+def _deepl_usage() -> dict:
+    """GET /v2/usage from the right DeepL host.
+
+    Returns DeepL's usage object (character_count / character_limit).
+    Free tier: 1,000,000 chars total, non-renewing. Raises if no key
+    is set or DeepL rejects the request.
+    """
+    key = _deepl_api_key()
+    if not key:
+        raise RuntimeError("DeepL key not set")
+    req = urllib.request.Request(
+        f"https://{_deepl_host(key)}/v2/usage",
+        headers={"Authorization": f"DeepL-Auth-Key {key}", "User-Agent": "Mozilla/5.0"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
 
 def _has_translatable_chars(text: str) -> bool:
@@ -1096,6 +1122,7 @@ class Handler(BaseHTTPRequestHandler):
         sensitive = (path == "/" or path == "/dashboard" or path == "/logs"
                      or path == "/jobs" or path == "/doc-jobs" or path == "/relay"
                      or path == "/events" or path == "/deepl-status"
+                     or path == "/deepl-usage"
                      or path == "/tunnel-url"
                      or path.startswith("/doc-outputs/") or path.startswith("/outputs/"))
         if sensitive and not self._authorized():
@@ -1154,6 +1181,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/deepl-status":
             key = _deepl_api_key()
             return self._json(200, {"key_set": bool(key), "key_preview": f"{key[:6]}...{key[-4:]}" if key else ""})
+        if path == "/deepl-usage":
+            try:
+                usage = _deepl_usage()
+            except Exception as e:  # noqa: BLE001
+                return self._json(502, {"error": str(e)[:200]})
+            return self._json(200, {"usage": usage})
         if path.startswith("/outputs/"):
             name = path[len("/outputs/"):]
             if "/" in name or name in ("", "."):
