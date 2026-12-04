@@ -25,6 +25,7 @@ class SubtitlePreviewScreen extends StatefulWidget {
     required this.style,
     required this.dual,
     this.shiftMs = 0,
+    this.showSpeakers = true,
   });
 
   final JobCheckpoint checkpoint;
@@ -36,6 +37,10 @@ class SubtitlePreviewScreen extends StatefulWidget {
   /// Item 4: global timing shift (ms) applied to the previewed/exported
   /// lines so the preview matches the burn.
   final int shiftMs;
+
+  /// Item 5: whether the `[1]` speaker prefix is exported and the
+  /// speaker tag is shown over the preview.
+  final bool showSpeakers;
 
   @override
   State<SubtitlePreviewScreen> createState() => _SubtitlePreviewScreenState();
@@ -171,7 +176,12 @@ class _SubtitlePreviewScreenState extends State<SubtitlePreviewScreen> {
     if (_exporting) return;
     setState(() => _exporting = true);
     try {
-      final content = buildExport(_lines, format, mode: _mode);
+      final content = buildExport(
+        _lines,
+        format,
+        mode: _mode,
+        showSpeakers: widget.showSpeakers,
+      );
       if (content.trim().isEmpty) {
         _showSnack('لا توجد ترجمة لتصديرها');
         return;
@@ -260,7 +270,33 @@ class _SubtitlePreviewScreenState extends State<SubtitlePreviewScreen> {
               right: 12,
               bottom: widget.style.position == 'top' ? null : 12,
               top: widget.style.position == 'top' ? 12 : null,
-              child: _buildSubtitleOverlay(_activeLine!),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  // Item 5: speaker tag over the subtitle.
+                  if (widget.showSpeakers && _activeLine!.speaker != null)
+                    Container(
+                      margin: const EdgeInsets.only(bottom: 4),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.black.withValues(alpha: 0.65),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Text(
+                        speakerDisplayName(_activeLine!.speaker!),
+                        style: const TextStyle(
+                          color: Colors.white70,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  _buildSubtitleOverlay(_activeLine!),
+                ],
+              ),
             ),
           if (!controller.value.isPlaying)
             const Icon(Icons.play_circle_filled, size: 56, color: Colors.white70),

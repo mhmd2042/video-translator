@@ -21,6 +21,7 @@ class SubtitleSettingsScreen extends StatefulWidget {
 class _SubtitleSettingsScreenState extends State<SubtitleSettingsScreen> {
   SubtitleStyle _style = SubtitleStyle.defaults;
   bool _dual = false;
+  bool _showSpeakers = true;
   int _shiftMs = 0;
   bool _loading = true;
 
@@ -42,14 +43,21 @@ class _SubtitleSettingsScreenState extends State<SubtitleSettingsScreen> {
   Future<void> _load() async {
     final style = await SubtitleSettingsStore.loadStyle();
     final dual = await SubtitleSettingsStore.loadDual();
+    final showSpeakers = await SubtitleSettingsStore.loadShowSpeakers();
     final shiftMs = await SubtitleSettingsStore.loadShiftMs();
     if (!mounted) return;
     setState(() {
       _style = style;
       _dual = dual;
+      _showSpeakers = showSpeakers;
       _shiftMs = shiftMs;
       _loading = false;
     });
+  }
+
+  Future<void> _updateShowSpeakers(bool show) async {
+    setState(() => _showSpeakers = show);
+    await SubtitleSettingsStore.saveShowSpeakers(show);
   }
 
   Future<void> _updateShift(int ms) async {
@@ -91,6 +99,15 @@ class _SubtitleSettingsScreenState extends State<SubtitleSettingsScreen> {
                   ),
                   value: _dual,
                   onChanged: _updateDual,
+                  contentPadding: EdgeInsets.zero,
+                ),
+                SwitchListTile(
+                  title: const Text('إظهار تسميات المتحدثين'),
+                  subtitle: const Text(
+                    'يُظهر [1] و[2] قبل أسطر كل متحدث في المعاينة والتصدير والحرق. التسميات التلقائية تخمين مبني على فترات الصمت وقد تخطئ — صحّحها من شاشة تحرير الترجمة.',
+                  ),
+                  value: _showSpeakers,
+                  onChanged: _updateShowSpeakers,
                   contentPadding: EdgeInsets.zero,
                 ),
                 const Divider(),

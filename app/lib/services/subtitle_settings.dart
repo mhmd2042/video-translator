@@ -64,6 +64,21 @@ class SubtitleSettingsStore {
     await prefs.setBool(_dualKey, dual);
   }
 
+  /// Item 5: whether the `[1]` speaker prefix is shown in preview /
+  /// export / burn. Off hides the labels without deleting them (they can
+  /// still be fixed in the editor).
+  static const _showSpeakersKey = 'show_speaker_labels';
+
+  static Future<bool> loadShowSpeakers() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(_showSpeakersKey) ?? true;
+  }
+
+  static Future<void> saveShowSpeakers(bool show) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_showSpeakersKey, show);
+  }
+
   static Future<Glossary> loadGlossary() async {
     try {
       final prefs = await SharedPreferences.getInstance();

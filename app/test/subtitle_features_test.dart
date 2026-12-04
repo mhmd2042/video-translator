@@ -228,6 +228,81 @@ void main() {
     });
   });
 
+  group('Item 5: manual speaker tagging', () {
+    List<SubtitleLine> sample() => const [
+      SubtitleLine(
+        index: 1,
+        startMs: 0,
+        endMs: 2000,
+        original: 'Hello',
+        translated: 'مرحبا',
+        speaker: '1',
+      ),
+      SubtitleLine(
+        index: 2,
+        startMs: 2500,
+        endMs: 4000,
+        original: 'Hi there',
+        translated: 'مرحبا بك',
+        speaker: '2',
+      ),
+      SubtitleLine(
+        index: 3,
+        startMs: 4500,
+        endMs: 6000,
+        original: 'Again',
+        translated: 'مجدداً',
+        speaker: '2',
+      ),
+    ];
+
+    test('setSpeaker changes one line and is undoable', () {
+      final ed = SubtitleEditor(sample());
+      expect(ed.setSpeaker(1, '1'), isTrue);
+      expect(ed.lines[1].speaker, '1');
+      expect(ed.undo(), isTrue);
+      expect(ed.lines[1].speaker, '2');
+    });
+
+    test('setSpeaker(null) clears, setSpeakerFrom covers the tail', () {
+      final ed = SubtitleEditor(sample());
+      expect(ed.setSpeaker(0, null), isTrue);
+      expect(ed.lines[0].speaker, isNull);
+      expect(ed.setSpeakerFrom(1, '3'), isTrue);
+      expect(ed.lines[1].speaker, '3');
+      expect(ed.lines[2].speaker, '3');
+    });
+
+    test('swapSpeakers flips 1 and 2 everywhere', () {
+      final ed = SubtitleEditor(sample());
+      expect(ed.swapSpeakers(), isTrue);
+      expect(ed.lines.map((l) => l.speaker).toList(), ['2', '1', '1']);
+    });
+
+    test('clearSpeakers removes all labels, keeps the text', () {
+      final ed = SubtitleEditor(sample());
+      expect(ed.clearSpeakers(), isTrue);
+      expect(ed.lines.every((l) => l.speaker == null), isTrue);
+      expect(ed.lines[0].translated, 'مرحبا');
+      expect(ed.clearSpeakers(), isFalse); // nothing left to clear
+    });
+
+    test('buildSrt showSpeakers=false hides the [n] prefix', () {
+      final lines = sample();
+      expect(buildSrt(lines), contains('[1] مرحبا'));
+      expect(buildSrt(lines, showSpeakers: false), isNot(contains('[1]')));
+      expect(
+        buildSrt(lines, showSpeakers: false),
+        contains('مرحبا'),
+      );
+    });
+
+    test('speakerDisplayName reads متحدث 1', () {
+      expect(speakerDisplayName('1'), 'متحدث 1');
+      expect(speakerDisplayName('2'), 'متحدث 2');
+    });
+  });
+
   group('SubtitleEditor', () {
     test('edit text and timing', () {
       final ed = SubtitleEditor(sampleLines());

@@ -134,6 +134,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   /// Item 4: global timing shift (ms) applied at preview / export / burn.
   int _timingShiftMs = 0;
+
+  /// Item 5: whether the `[1]` speaker prefix is shown in preview /
+  /// export / burn.
+  bool _showSpeakers = true;
   Glossary _glossary = const Glossary();
 
   /// Job ids whose checkpoint holds segments, i.e. jobs whose subtitles
@@ -167,6 +171,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   Future<void> _loadSubtitleSettings() async {
     _subtitleStyle = await SubtitleSettingsStore.loadStyle();
     _dualSubtitles = await SubtitleSettingsStore.loadDual();
+    _showSpeakers = await SubtitleSettingsStore.loadShowSpeakers();
     _timingShiftMs = await SubtitleSettingsStore.loadShiftMs();
     _glossary = await SubtitleSettingsStore.loadGlossary();
     try {
@@ -1084,6 +1089,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     return buildSrt(
       lines,
       mode: _dualSubtitles ? SubtitleMode.dual : SubtitleMode.translated,
+      showSpeakers: _showSpeakers,
     );
   }
 
@@ -1119,6 +1125,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           checkpoint: cp,
           checkpointDir: dir,
           dual: _dualSubtitles,
+          showSpeakers: _showSpeakers,
           alreadyBurned: job.isDone,
         ),
       ),
@@ -1147,6 +1154,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           style: _subtitleStyle,
           dual: _dualSubtitles,
           shiftMs: _timingShiftMs,
+          showSpeakers: _showSpeakers,
         ),
       ),
     );
@@ -1160,6 +1168,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     );
     _subtitleStyle = await SubtitleSettingsStore.loadStyle();
     _dualSubtitles = await SubtitleSettingsStore.loadDual();
+    _showSpeakers = await SubtitleSettingsStore.loadShowSpeakers();
     _timingShiftMs = await SubtitleSettingsStore.loadShiftMs();
     if (mounted) setState(() {});
   }

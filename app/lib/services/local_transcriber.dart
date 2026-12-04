@@ -87,6 +87,14 @@ class LocalTranscriber {
   /// diarization labels segments with a speaker number (1/2) so alternating
   /// dialogue gets separate, labelled lines.
   ///
+  /// Honest limit (Item 5): the guess is only a pause heuristic — a long
+  /// silence is read as a speaker change, so it is often wrong (pauses
+  /// happen mid-sentence, speakers change without a pause, and A-B-A
+  /// cannot be recognised). The labels are therefore always correctable
+  /// by hand in the subtitle editor, and can be hidden from the
+  /// Settings screen. Real acoustic diarization (sherpa-onnx) is a
+  /// separate, unproven experiment — not wired in here.
+  ///
   /// [shouldStop] is polled every 400 ms while the native call runs: when
   /// it fires, [_TranscribeStopRequested] is thrown so the caller can pause
   /// at once instead of waiting for the whole file. The native Whisper call

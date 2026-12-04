@@ -19,6 +19,7 @@ class SubtitleEditorScreen extends StatefulWidget {
     required this.checkpointDir,
     required this.dual,
     required this.alreadyBurned,
+    this.showSpeakers = true,
   });
 
   final JobCheckpoint checkpoint;
@@ -26,6 +27,9 @@ class SubtitleEditorScreen extends StatefulWidget {
 
   /// Current dual-language setting: the rebuilt SRT follows it.
   final bool dual;
+
+  /// Item 5: whether the rebuilt SRT keeps the `[1]` speaker prefix.
+  final bool showSpeakers;
 
   /// The video was already burned: edits still save to the subtitle file
   /// and can be exported, but the burned video itself will not change.
@@ -141,6 +145,35 @@ class _SubtitleEditorScreenState extends State<SubtitleEditorScreen> {
     if (!_dirty) setState(() => _dirty = true);
   }
 
+  void _refresh() => setState(() => _dirty = true);
+
+  /// Item 5: bulk speaker actions (undoable, via the editor model).
+  Future<void> _confirmBulkSpeaker(
+    String title,
+    String body,
+    bool Function() run,
+  ) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: AppColors.surface,
+        title: Text(title),
+        content: Text(body),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('إلغاء'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('تأكيد'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true && run()) _refresh();
+  }
+
   void _showSnack(String message) {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
@@ -166,6 +199,7 @@ class _SubtitleEditorScreenState extends State<SubtitleEditorScreen> {
               mode: widget.dual
                   ? SubtitleMode.dual
                   : SubtitleMode.translated,
+              showSpeakers: widget.showSpeakers,
             )
           : null;
       await cp.save(widget.checkpointDir);
@@ -242,6 +276,37 @@ class _SubtitleEditorScreenState extends State<SubtitleEditorScreen> {
                   : null,
               icon: const Icon(Icons.redo),
               tooltip: 'إعادة',
+            ),
+            // Item 5: bulk speaker fixes.
+            PopupMenuButton<String>(
+              icon: const Icon(Icons.record_voice_over),
+              tooltip: 'تسميات المتحدثين',
+              onSelected: (v) {
+                if (v == 'swap') {
+                  if (_editor.swapSpeakers()) {
+                    _refresh();
+                    _showSnack('تم تبديل المتحدثين 1 و2');
+                  } else {
+                    _showSnack('لا توجد تسميات للتبديل');
+                  }
+                } else if (v == 'clear') {
+                  _confirmBulkSpeaker(
+                    'مسح كل تسميات المتحدثين؟',
+                    'ستُزال تسميات [1] و[2] من كل الأسطر (النصوص نفسها لا تتغير).',
+                    _editor.clearSpeakers,
+                  );
+                }
+              },
+              itemBuilder: (_) => const [
+                PopupMenuItem(
+                  value: 'swap',
+                  child: Text('تبديل المتحدثين 1 ↔ 2'),
+                ),
+                PopupMenuItem(
+                  value: 'clear',
+                  child: Text('مسح كل التسميات'),
+                ),
+              ],
             ),
             IconButton(
               onPressed: _saving ? null : _save,
@@ -475,6 +540,42 @@ class _SubtitleEditorScreenState extends State<SubtitleEditorScreen> {
             const SizedBox(height: 8),
             Row(
               children: [
+                // Item 5: per-line speaker tag (manual fix for the
+                // gap-based auto-guess) + apply-to-following.
+                DropdownButton<String?>(
+                  value: line.speaker,
+                  isDense: true,
+                  underline: const SizedBox.shrink(),
+                  style: const TextStyle(fontSize: 12),
+                  items: const [
+                    DropdownMenuItem(
+                      value: null,
+                      child: Text('بلا متحدث'),
+                    ),
+                    DropdownMenuItem(value: '1', child: Text('متحدث 1')),
+                    DropdownMenuItem(value: '2', child: Text('متحدث 2')),
+                    DropdownMenuItem(value: '3', child: Text('متحدث 3')),
+                  ],
+                  onChanged: (v) {
+                    if (_editor.setSpeaker(pos, v)) _refresh();
+                  },
+                ),
+                IconButton(
+                  onPressed: () {
+                    if (_editor.setSpeakerFrom(pos, line.speaker)) {
+                      _refresh();
+                      _showSnack(
+                        line.speaker == null
+                            ? 'تمت إزالة المتحدث من هذا السطر وكل ما بعده'
+                            : 'تم تطبيق ${speakerDisplayName(line.speaker!)} على هذا السطر وكل ما بعده',
+                      );
+                    }
+                  },
+                  icon: const Icon(Icons.arrow_downward, size: 16),
+                  tooltip: 'تطبيق هذا المتحدث على كل الأسطر اللاحقة',
+                  visualDensity: VisualDensity.compact,
+                ),
+                const Spacer(),
                 _miniAction(
                   icon: Icons.call_split,
                   label: 'تقسيم',

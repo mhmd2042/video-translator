@@ -34,6 +34,9 @@ class SubtitleLine {
     String? original,
     String? translated,
     String? speaker,
+    // Item 5: copyWith(speaker: null) cannot clear (null means "keep"),
+    // so clearing goes through this flag.
+    bool clearSpeaker = false,
   }) {
     return SubtitleLine(
       index: index ?? this.index,
@@ -41,7 +44,7 @@ class SubtitleLine {
       endMs: endMs ?? this.endMs,
       original: original ?? this.original,
       translated: translated ?? this.translated,
-      speaker: speaker ?? this.speaker,
+      speaker: clearSpeaker ? null : (speaker ?? this.speaker),
     );
   }
 
@@ -168,17 +171,27 @@ int? parseTimeToMs(String raw) {
   return ((h * 60 + min) * 60 + sec) * 1000 + ms;
 }
 
-String _cueText(SubtitleLine line, SubtitleMode mode) {
+/// Item 5: human-readable speaker label for the UI ("متحدث 1").
+/// The SRT/VTT/TXT files keep the compact `[1]` prefix instead.
+String speakerDisplayName(String speaker) => 'متحدث $speaker';
+
+String _cueText(
+  SubtitleLine line,
+  SubtitleMode mode, {
+  bool showSpeakers = true,
+}) {
+  final prefix = (showSpeakers && line.speaker != null)
+      ? '[${line.speaker}] '
+      : '';
   switch (mode) {
     case SubtitleMode.translated:
       final t = line.translated.isNotEmpty ? line.translated : line.original;
-      return line.speaker == null ? t : '[${line.speaker}] $t';
+      return '$prefix$t';
     case SubtitleMode.original:
       return line.original;
     case SubtitleMode.dual:
       final trans =
           line.translated.isNotEmpty ? line.translated : line.original;
-      final prefix = line.speaker == null ? '' : '[${line.speaker}] ';
       if (line.original.isEmpty) return '$prefix$trans';
       if (trans == line.original) return '$prefix$trans';
       return '${line.original}\n$prefix$trans';
@@ -189,14 +202,20 @@ String _cueText(SubtitleLine line, SubtitleMode mode) {
 /// Lines are emitted in time order, numbered 1..n, with no overlaps
 /// (a cue that would start before the previous one ends is clamped to
 /// the previous end, mirroring the pipeline's timing rules).
-String buildSrt(List<SubtitleLine> lines, {SubtitleMode mode = SubtitleMode.translated}) {
+/// Item 5: [showSpeakers] (default true) controls the `[1]` speaker
+/// prefix; turning it off hides the labels without deleting them.
+String buildSrt(
+  List<SubtitleLine> lines, {
+  SubtitleMode mode = SubtitleMode.translated,
+  bool showSpeakers = true,
+}) {
   final ordered = List<SubtitleLine>.from(lines)
     ..sort((a, b) => a.startMs.compareTo(b.startMs));
   final buf = StringBuffer();
   var prevEnd = 0;
   var n = 0;
   for (final l in ordered) {
-    final text = _cueText(l, mode).trim();
+    final text = _cueText(l, mode, showSpeakers: showSpeakers).trim();
     if (text.isEmpty) continue;
     var start = l.startMs;
     var end = l.endMs;
@@ -210,13 +229,17 @@ String buildSrt(List<SubtitleLine> lines, {SubtitleMode mode = SubtitleMode.tran
 }
 
 /// Builds a WebVTT document from [lines] in the given [mode].
-String buildVtt(List<SubtitleLine> lines, {SubtitleMode mode = SubtitleMode.translated}) {
+String buildVtt(
+  List<SubtitleLine> lines, {
+  SubtitleMode mode = SubtitleMode.translated,
+  bool showSpeakers = true,
+}) {
   final ordered = List<SubtitleLine>.from(lines)
     ..sort((a, b) => a.startMs.compareTo(b.startMs));
   final buf = StringBuffer('WEBVTT\n\n');
   var prevEnd = 0;
   for (final l in ordered) {
-    final text = _cueText(l, mode).trim();
+    final text = _cueText(l, mode, showSpeakers: showSpeakers).trim();
     if (text.isEmpty) continue;
     var start = l.startMs;
     var end = l.endMs;
@@ -230,12 +253,16 @@ String buildVtt(List<SubtitleLine> lines, {SubtitleMode mode = SubtitleMode.tran
 
 /// Builds a plain-text export: one block per segment. In dual mode each
 /// block holds the original line followed by the translated line.
-String buildTxt(List<SubtitleLine> lines, {SubtitleMode mode = SubtitleMode.translated}) {
+String buildTxt(
+  List<SubtitleLine> lines, {
+  SubtitleMode mode = SubtitleMode.translated,
+  bool showSpeakers = true,
+}) {
   final ordered = List<SubtitleLine>.from(lines)
     ..sort((a, b) => a.startMs.compareTo(b.startMs));
   final blocks = <String>[];
   for (final l in ordered) {
-    final text = _cueText(l, mode).trim();
+    final text = _cueText(l, mode, showSpeakers: showSpeakers).trim();
     if (text.isEmpty) continue;
     blocks.add(text);
   }
@@ -269,11 +296,15 @@ String buildExport(
   List<SubtitleLine> lines,
   SubtitleExportFormat format, {
   SubtitleMode mode = SubtitleMode.translated,
+  bool showSpeakers = true,
 }) {
   return switch (format) {
-    SubtitleExportFormat.srt => buildSrt(lines, mode: mode),
-    SubtitleExportFormat.vtt => buildVtt(lines, mode: mode),
-    SubtitleExportFormat.txt => buildTxt(lines, mode: mode),
+    SubtitleExportFormat.srt =>
+      buildSrt(lines, mode: mode, showSpeakers: showSpeakers),
+    SubtitleExportFormat.vtt =>
+      buildVtt(lines, mode: mode, showSpeakers: showSpeakers),
+    SubtitleExportFormat.txt =>
+      buildTxt(lines, mode: mode, showSpeakers: showSpeakers),
   };
 }
 
@@ -364,6 +395,61 @@ class SubtitleEditor {
     if (end <= start) return false;
     _pushUndo();
     _lines[pos] = _lines[pos].copyWith(startMs: start, endMs: end);
+    return true;
+  }
+
+  /// Item 5: manual speaker tagging. The automatic labels come from a
+  /// gap-based guess (whisper_kit's SimpleDiarization: a long pause is
+  /// read as a speaker change), which is often wrong — so every label
+  /// can be fixed by hand here. [speaker] is '1' / '2' / '3' or null
+  /// for "no speaker". All four operations are undoable.
+  bool setSpeaker(int pos, String? speaker) {
+    if (!_validPos(pos)) return false;
+    if (_lines[pos].speaker == speaker) return true;
+    _pushUndo();
+    _lines[pos] = speaker == null
+        ? _lines[pos].copyWith(clearSpeaker: true)
+        : _lines[pos].copyWith(speaker: speaker);
+    return true;
+  }
+
+  /// Set the speaker for this line and every line after it — for a long
+  /// stretch by one speaker without tapping every row.
+  bool setSpeakerFrom(int pos, String? speaker) {
+    if (!_validPos(pos)) return false;
+    _pushUndo();
+    for (var i = pos; i < _lines.length; i++) {
+      _lines[i] = speaker == null
+          ? _lines[i].copyWith(clearSpeaker: true)
+          : _lines[i].copyWith(speaker: speaker);
+    }
+    return true;
+  }
+
+  /// Swap two speaker labels across all lines (default '1' <-> '2'):
+  /// for when the guess got the two voices the wrong way round.
+  bool swapSpeakers([String a = '1', String b = '2']) {
+    if (!_lines.any((l) => l.speaker == a || l.speaker == b)) return false;
+    _pushUndo();
+    _lines = [
+      for (final l in _lines)
+        if (l.speaker == a)
+          l.copyWith(speaker: b)
+        else if (l.speaker == b)
+          l.copyWith(speaker: a)
+        else
+          l,
+    ];
+    return true;
+  }
+
+  /// Remove every speaker label (the lines themselves stay untouched).
+  bool clearSpeakers() {
+    if (!_lines.any((l) => l.speaker != null)) return false;
+    _pushUndo();
+    _lines = [
+      for (final l in _lines) l.copyWith(clearSpeaker: true),
+    ];
     return true;
   }
 
