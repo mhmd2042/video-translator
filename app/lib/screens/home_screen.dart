@@ -24,6 +24,7 @@ import '../services/subtitle_style.dart';
 import '../theme.dart';
 import '../widgets/app_logo.dart';
 import '../widgets/empty_state.dart';
+import '../widgets/extra_langs_picker.dart';
 import '../widgets/job_card.dart';
 import '../widgets/language_picker.dart';
 import 'doc_screen.dart';
@@ -1631,40 +1632,16 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             // Item 3: extra target languages — translated from the same
             // transcription, so they cost translation time only.
             const SizedBox(height: AppSpacing.s2),
-            Text(
-              'لغات ترجمة إضافية (من نفس التفريغ)',
-              style: AppTextStyles.label.copyWith(
-                color: AppTextStyles.label.color ?? AppColors.textSecondary,
+            ExtraLangsPicker(
+              languages: langs,
+              targetLang: _targetLang,
+              selected: _extraLangs,
+              onToggle: (lang, on) => setState(
+                () => on
+                    ? _extraLangs.add(lang)
+                    : _extraLangs.remove(lang),
               ),
             ),
-            const SizedBox(height: 4),
-            Wrap(
-              spacing: 6,
-              runSpacing: 2,
-              children: [
-                for (final entry in langs.entries)
-                  if (entry.key != 'auto' && entry.key != _targetLang)
-                    FilterChip(
-                      label: Text(entry.value),
-                      selected: _extraLangs.contains(entry.key),
-                      onSelected: (on) => setState(
-                        () => on
-                            ? _extraLangs.add(entry.key)
-                            : _extraLangs.remove(entry.key),
-                      ),
-                    ),
-              ],
-            ),
-            if (_extraLangs.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: Text(
-                  'ستُترجم إلى ${_extraLangs.length} ${_extraLangs.length == 1 ? 'لغة إضافية' : 'لغات إضافية'} إضافة إلى ${langs[_targetLang] ?? _targetLang} — المعاينة والتصدير متاحان لكل لغة.',
-                  style: AppTextStyles.bodySmall.copyWith(
-                    color: AppColors.textSecondary,
-                  ),
-                ),
-              ),
           ],
         ),
       ),
